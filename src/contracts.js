@@ -53,6 +53,20 @@ export const DEFAULTS = {
     gateChi2: 9.21,
     authority: 'slow',
     authorityRecover: 3,
+    // Physical speed limit: nothing in this world moves faster than maxSpeedMps (the target
+    // peaks at 3.65 m/s on 'loop' at the default speed). 0 turns all three uses off:
+    //  1. Reachability. Remember the last authority reading the filter ACCEPTED (or reset
+    //     onto). A gated authority reading only counts toward the authorityRecover streak if
+    //     it could have been reached from there: distance <= maxSpeedMps * dt + 3 * hypot(sigmas).
+    //     An unreachable one (a teleport, e.g. the GPU picking a decoy 10 m away) is counted
+    //     in stats.implausible and neither advances nor clears the streak.
+    //  2. A reset (recovery) starts with velocity 0 if the two readings it would take its
+    //     velocity from imply more than maxSpeedMps.
+    //  3. No estimator reports or carries a velocity above maxSpeedMps: the two Kalman filters
+    //     scale their velocity down after every update/reset, and dead reckoning scales down
+    //     the velocity it projects with.
+    // Rewind decides all of this in capture order during replay, so it stays order-independent.
+    maxSpeedMps: 6,
   },
 
   chartWindowMs: 10000,   // rolling window for rmse and series
@@ -100,7 +114,7 @@ export const ESTIMATOR_IDS = ESTIMATORS.map((e) => e.id);
  * @property {string} id
  * @property {(m:Measurement, nowMs:number) => void} onMeasurement   called in arrival order
  * @property {(nowMs:number) => (Estimate|null)} estimate           null until it has data
- * @property {() => {rewinds:number, replayed:number, dropped:number, gated:number, recoveries:number}} stats
+ * @property {() => {rewinds:number, replayed:number, dropped:number, gated:number, recoveries:number, implausible:number}} stats
  * @property {() => void} reset
  *
  * @typedef {Object} WorldView    returned by world.view(); plain data, safe to read every frame
@@ -115,7 +129,7 @@ export const ESTIMATOR_IDS = ESTIMATORS.map((e) => e.id);
  * @property {Object<string, number|null>} err                 |est - truth| now, meters
  * @property {Object<string, number|null>} rmse                over the last chartWindowMs
  * @property {Object<string, number>} chase                    |robot - truth| now, meters
- * @property {Object<string, {rewinds:number,replayed:number,dropped:number,gated:number,recoveries:number}>} stats
+ * @property {Object<string, {rewinds:number,replayed:number,dropped:number,gated:number,recoveries:number,implausible:number}>} stats
  * @property {{t:number[], err:Object<string, (number|null)[]>}} series   sampled every 50 ms over chartWindowMs
  */
 
