@@ -1,6 +1,9 @@
 // Top-down world view. Meters → CSS pixels with one uniform scale.
 import { ESTIMATORS, ESTIMATOR_IDS } from '../contracts.js';
 import { DASH, theme, fitCanvas } from './style.js';
+import { PROTOCOL } from '../live/protocol.js';
+
+const STALE_MS = PROTOCOL.staleMs;
 
 const LABEL = Object.fromEntries(ESTIMATORS.map((e) => [e.id, e.label]));
 const heading = {}; // last known robot heading per estimator, so a stopped robot keeps pointing somewhere
@@ -8,7 +11,12 @@ const heading = {}; // last known robot heading per estimator, so a stopped robo
 export function createWorldRenderer(canvas) {
   let scale = 1;
 
-  function draw(view, { compare = false } = {}) {
+  /**
+   * liveInFlight: frames at the remote model right now, from driver.inFlight() ([{sensor, tCapture, x, y}]).
+   * Drawn hollow at the capture spot like simulated ones. Their arrival time is unknown, so instead of a
+   * progress arc they get a dashed ring that closes over one second (the server skips frames older than that).
+   */
+  function draw(view, { compare = false, liveInFlight = [] } = {}) {
     const { width: W, height: H } = view.config.world;
     const cssW = canvas.parentElement.clientWidth || 600;
     const cssH = Math.round(cssW * H / W);
@@ -67,6 +75,18 @@ export function createWorldRenderer(canvas) {
       ctx.beginPath(); ctx.arc(x, y, 7.5, 0, Math.PI * 2); ctx.stroke();
       ctx.globalAlpha = 0.9;
       ctx.beginPath(); ctx.arc(x, y, 7.5, -Math.PI / 2, -Math.PI / 2 + p * Math.PI * 2); ctx.stroke();
+    }
+    for (const m of liveInFlight) {
+      const age = Math.max(0, view.t - m.tCapture);
+      const p = Math.min(1, age / STALE_MS);
+      const x = px(m.x), y = px(m.y);
+      ctx.strokeStyle = c.ink; ctx.lineWidth = 1.2; ctx.setLineDash([]);
+      ctx.globalAlpha = 0.85;
+      mark(ctx, m.sensor || 'slow', x, y, 3.6, false);
+      ctx.setLineDash([2, 2.5]);
+      ctx.globalAlpha = 0.8;
+      ctx.beginPath(); ctx.arc(x, y, 7.5, -Math.PI / 2, -Math.PI / 2 + p * Math.PI * 2); ctx.stroke();
+      ctx.setLineDash([]);
     }
     ctx.globalAlpha = 1;
 

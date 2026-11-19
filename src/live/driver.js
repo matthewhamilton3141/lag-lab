@@ -1,0 +1,255 @@
+// The live driver: the robot side of the split brain (protocol.js).
+//
+// Every world tick it checks each sensor whose source is 'live'. At a capture instant
+// it renders ONE camera frame of the truth (shared if both sensors capture together),
+//   fast (local model): runs the cheap detector right now, measures how long that
+//     really took, and the result reaches the estimators on the first world tick at or
+//     after tCapture + compute + sensors.fast.latencyMs (its "release time");
+//   slow (remote model): encodes the frame as PNG and posts it to the GPU box; the
+//     answer is injected whenever the fetch resolves (between ticks), stamped with
+//     the original capture time.
+// world.inject() delivers on the next step, so every estimator faces the real delay.
+// tick() never blocks and never throws.
+//
+// Where the local detector looks (config.live.localHint, not in DEFAULTS yet):
+//   'estimate' (default): near the active estimator's current estimate. Helpful, but it
+//     is a feedback loop: if the estimator gets fooled, the detector looks in the wrong
+//     place, finds the decoy again, and fools the estimator some more.
+//   'own': near the detector's own last hit. No feedback from the estimator at all.
+
+import { TICK_MS } from '../contracts.js';
+import { LIVE_DEFAULTS } from './protocol.js';
+import { createSchedule } from '../sim/sensors.js';
+import { renderFrame as defaultRender } from './scene.js';
+import { detectLocal as defaultDetect } from './localDetector.js';
+import { encodeGrayPng } from './png.js';
+import { createRemoteClient, pct } from './remoteClient.js';
+
+const TRUTH_KEEP_MS = 10000;  // truth history for scoring late answers
+const ERR_WINDOW = 3000;   // error samples kept (about 100 s of local frames)
+const OUTLIER_M = 1;
+
+/**
+ * @param {object} opts
+ * @param {object} opts.world                 a world from createWorld()
+ * @param {typeof fetch} [opts.fetchImpl]
+ * @param {(frame) => Promise<Uint8Array>} [opts.encodePng]
+ * @param {() => number} [opts.nowMs]         wall clock, ms
+ * @param {Function} [opts.renderFrame]       for tests
+ * @param {Function} [opts.detectLocal]       for tests
+ * @param {number} [opts.timeoutMs]           remote request timeout
+ */
+export function createLiveDriver({
+  world,
+  fetchImpl = globalThis.fetch?.bind(globalThis),
+  encodePng = encodeGrayPng,
+  nowMs = () => performance.now(),
+  renderFrame = defaultRender,
+  detectLocal = defaultDetect,
+  timeoutMs = 5000,
+} = {}) {
+  if (!world) throw new Error('createLiveDriver needs a world');
+  let cfg = readConfig();
+  const client = createRemoteClient({ getConfig: () => cfg.live, fetchImpl, nowMs, timeoutMs });
+
+  let stopped = false;
+  let epoch = 0;
+  let seq = 0;               // request id sent to the server (echoed back)
+  let lastT = -1;
+  let schedules, truthHist, held, flying, last, localStats, remoteErr, remoteLag, lastLocalHit, lastInjectError;
+
+  function resetState() {
+    epoch++;
+    schedules = { fast: createSchedule('fast'), slow: createSchedule('slow') };
+    truthHist = new Map();   // t -> {x, y}
+    held = [];               // local results waiting for their release time
+    flying = new Map();      // remote frames in flight: key -> {sensor, tCapture, x, y}
+    last = { t: null, frame: null, local: null, remote: null };
+    localStats = { frames: 0, hits: 0, misses: 0, compute: [], err: [], outliers: 0 };
+    remoteErr = [];
+    remoteLag = [];          // world ms from capture to arrival (tArrive - tCapture)
+    lastLocalHit = null;
+  }
+  resetState();
+
+  function readConfig() {
+    const p = typeof world.peek === 'function' ? world.peek() : null;
+    const c = p ? p.config : world.view().config;
+    return { ...c, live: { ...LIVE_DEFAULTS, ...(c.live ?? {}) } };
+  }
+
+  function peek() {
+    if (typeof world.peek === 'function') return world.peek();
+    const v = world.view();
+    return { t: v.t, truth: v.truth, est: v.est[v.config.active] ?? null, config: v.config };
+  }
+
+  /** Inject unless the world has moved on (reset) since `ep`. Never throws. */
+  function safeInject(ep, m) {
+    if (stopped || ep !== epoch) return false;
+    try {
+      const t = peek().t;
+      if (t < lastT) return false;       // the world restarted since this capture
+      world.inject(m);
+      if (m.sensor === 'slow') push(remoteLag, t + TICK_MS - m.tCapture); // delivered on the next step
+      return true;
+    } catch (err) {
+      lastInjectError = err?.message ?? String(err);
+      return false;
+    }
+  }
+
+  function tick() {
+    if (stopped) return;
+    try { tickInner(); } catch (err) { lastInjectError = `tick: ${err?.message ?? err}`; }
+  }
+
+  function tickInner() {
+    const p = peek();
+    cfg = { ...p.config, live: { ...LIVE_DEFAULTS, ...(p.config.live ?? {}) } };
+    const t = p.t;
+    if (t < lastT) resetState();   // world.reset(), a seed or motion change
+    lastT = t;
+    truthHist.set(t, { x: p.truth.x, y: p.truth.y });
+    if (truthHist.size > TRUTH_KEEP_MS / TICK_MS) {
+      for (const k of truthHist.keys()) { if (k < t - TRUTH_KEEP_MS) truthHist.delete(k); else break; }
+    }
+
+    try {
+      capture(p, t);
+    } finally {
+      releaseHeld(t);
+    }
+  }
+
+  /**
+   * Hand local results to the world. world.inject() delivers on the NEXT step (at
+   * t + TICK_MS), so a result is injected on the tick just before its release time is
+   * reached: it then arrives on the first tick >= releaseAt. Runs after this tick's
+   * capture, so a result due right away still goes out on the very next tick (that is
+   * the earliest possible: this tick's estimators have already run).
+   */
+  function releaseHeld(t) {
+    if (!held.length) return;
+    const keep = [];
+    for (const h of held) {
+      if (t + TICK_MS >= h.releaseAt) safeInject(epoch, { sensor: 'fast', tCapture: h.tCapture, x: h.x, y: h.y, sigma: cfg.live.localSigmaM });
+      else keep.push(h);
+    }
+    held = keep;
+  }
+
+  function capture(p, t) {
+    const live = (name) => cfg.sensors[name]?.source === 'live';
+    const due = {};
+    for (const name of ['fast', 'slow']) {
+      const sp = cfg.sensors[name];
+      due[name] = schedules[name].due(t, sp.rateHz, Boolean(sp.enabled) && live(name));
+    }
+    if (!due.fast && !due.slow) return;
+
+    const frame = renderFrame({ seed: cfg.seed, t, x: p.truth.x, y: p.truth.y });
+    last = { t, frame, local: null, remote: last.remote };
+
+    if (due.fast) {
+      localStats.frames++;
+      // 'own': only the detector's own last hit; 'estimate' (default): the active
+      // estimator's estimate, or the last hit before the estimator has any data.
+      const hintMode = cfg.live.localHint === 'own' ? 'own' : 'estimate';
+      const hint = hintMode === 'estimate' && p.est ? { x: p.est.x, y: p.est.y } : lastLocalHit;
+      const t0 = nowMs();
+      let det = null;
+      try {
+        det = detectLocal(frame, { hint, threshold: cfg.live.localThreshold, gateM: cfg.live.localGateM });
+      } catch (err) {
+        lastInjectError = `local: ${err?.message ?? err}`;
+      }
+      const computeMs = Math.max(0, nowMs() - t0);
+      push(localStats.compute, computeMs);
+      if (det) {
+        localStats.hits++;
+        lastLocalHit = det;
+        last.local = { ...det };
+        const e = Math.hypot(det.x - p.truth.x, det.y - p.truth.y);
+        push(localStats.err, e);
+        if (e > OUTLIER_M) localStats.outliers++;
+        held.push({ tCapture: t, x: det.x, y: det.y, releaseAt: t + computeMs + Math.max(0, cfg.sensors.fast.latencyMs || 0) });
+      } else {
+        localStats.misses++;
+      }
+    }
+
+    if (due.slow) {
+      const ep = epoch;
+      const key = ++seq;
+      const before = client.inFlight;
+      // png is lazy: a frame dropped for maxInFlight is never encoded.
+      const req = client.send({ id: key, tCapture: t, png: () => encodePng(frame), width: frame.width });
+      if (client.inFlight > before) flying.set(key, { sensor: 'slow', tCapture: t, x: p.truth.x, y: p.truth.y });
+      req.then((r) => {
+        flying.delete(key);
+        if (!r || stopped || ep !== epoch) return;
+        if (r.ok && !r.skipped) last.remote = { tCapture: r.tCapture, dets: r.dets.map((d) => ({ ...d })) };
+        if (!r.det) return;
+        const truth = truthHist.get(r.tCapture);
+        if (truth) push(remoteErr, Math.hypot(r.det.x - truth.x, r.det.y - truth.y));
+        safeInject(ep, { sensor: 'slow', tCapture: r.tCapture, x: r.det.x, y: r.det.y, sigma: cfg.live.remoteSigmaM });
+      }, () => { flying.delete(key); });
+    }
+  }
+
+  function stats() {
+    const r = client.stats();
+    return {
+      remote: {
+        sent: r.sent, received: r.received, dropped: r.dropped, skipped: r.skipped, misses: r.misses,
+        errors: r.errors, inFlight: r.inFlight,
+        rttMs: r.rttMs, inferMs: r.inferMs, queueMs: r.queueMs,
+        errM: errSummary(remoteErr),
+        model: r.model, lastError: r.lastError,
+        encodeMs: r.encodeMs, pngBytes: r.pngBytes,
+        latencyMs: { p25: pct(remoteLag, 0.25), p50: pct(remoteLag, 0.5), p75: pct(remoteLag, 0.75) },
+      },
+      local: {
+        frames: localStats.frames, hits: localStats.hits, misses: localStats.misses,
+        computeMs: { p50: pct(localStats.compute, 0.5) },
+        errM: errSummary(localStats.err),
+        outliers: localStats.outliers,
+      },
+      lastError: lastInjectError ?? null,
+    };
+  }
+
+  return {
+    tick,
+    health: () => client.health(),
+    stats,
+    lastFrame() {
+      return {
+        t: last.t,
+        frame: last.frame,
+        local: last.local ? { ...last.local } : null,
+        remote: last.remote ? { tCapture: last.remote.tCapture, dets: last.remote.dets.map((d) => ({ ...d })) } : null,
+      };
+    },
+    inFlight() {
+      return [...flying.values()].map((m) => ({ ...m }));
+    },
+    stop() {
+      stopped = true;
+      client.abortAll();
+      flying.clear();
+      held = [];
+    },
+  };
+}
+
+function push(arr, v) {
+  arr.push(v);
+  if (arr.length > ERR_WINDOW) arr.shift();
+}
+
+function errSummary(arr) {
+  if (!arr.length) return { p50: null, rms: null };
+  return { p50: pct(arr, 0.5), rms: Math.sqrt(arr.reduce((s, v) => s + v * v, 0) / arr.length) };
+}

@@ -10,12 +10,14 @@ import { createWorld } from './world.js';
  * @param {number} [opts.durationMs]  per seed (default 60000)
  * @param {number[]} [opts.seeds]     default [1,2,3,4,5]
  * @param {number} [opts.warmupMs]    ignored at the start of each run (default 2000)
- * @returns {{id:string, label:string, rmse:number, p95:number, chaseRmse:number, rewinds:number, dropped:number}[]}
+ * @returns {{id:string, label:string, rmse:number, p95:number, chaseRmse:number, rewinds:number, dropped:number, gated:number, recoveries:number}[]}
  *   rmse: estimate-vs-truth RMS error (m), p95: 95th percentile of that error,
  *   chaseRmse: robot-vs-truth RMS distance (m). Pooled over all seeds.
+ *   rewinds/dropped/gated/recoveries: the estimator's stats() summed over seeds (gated = outliers
+ *   rejected, recoveries = times a filter reset onto the authority after it kept disagreeing).
  */
 export function runBench({ config = {}, durationMs = 60000, seeds = [1, 2, 3, 4, 5], warmupMs = 2000 } = {}) {
-  const acc = Object.fromEntries(ESTIMATORS.map((e) => [e.id, { e: [], c2: 0, n: 0, rewinds: 0, dropped: 0 }]));
+  const acc = Object.fromEntries(ESTIMATORS.map((e) => [e.id, { e: [], c2: 0, n: 0, rewinds: 0, dropped: 0, gated: 0, recoveries: 0 }]));
   for (const seed of seeds) {
     const w = createWorld(mergeConfig(config, { seed }));
     w.advance(warmupMs);
@@ -34,6 +36,8 @@ export function runBench({ config = {}, durationMs = 60000, seeds = [1, 2, 3, 4,
     for (const { id } of ESTIMATORS) {
       acc[id].rewinds += stats[id]?.rewinds ?? 0;
       acc[id].dropped += stats[id]?.dropped ?? 0;
+      acc[id].gated += stats[id]?.gated ?? 0;
+      acc[id].recoveries += stats[id]?.recoveries ?? 0;
     }
   }
   return ESTIMATORS.map(({ id, label }) => {
@@ -41,7 +45,7 @@ export function runBench({ config = {}, durationMs = 60000, seeds = [1, 2, 3, 4,
     const sorted = Float64Array.from(a.e).sort();
     const rmse = sorted.length ? Math.sqrt(sorted.reduce((s, v) => s + v * v, 0) / sorted.length) : NaN;
     const p95 = sorted.length ? sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * 0.95))] : NaN;
-    return { id, label, rmse, p95, chaseRmse: a.n ? Math.sqrt(a.c2 / a.n) : NaN, rewinds: a.rewinds, dropped: a.dropped };
+    return { id, label, rmse, p95, chaseRmse: a.n ? Math.sqrt(a.c2 / a.n) : NaN, rewinds: a.rewinds, dropped: a.dropped, gated: a.gated, recoveries: a.recoveries };
   });
 }
 

@@ -19,6 +19,24 @@ const TUNING_FIELDS = [
     note: 'How sharply the Kalman filters expect the target to turn.' },
 ];
 
+// Outlier gate choices for estimators.gateChi2 (chi-square cut-offs for a 2D position).
+// The % is how many honest readings pass; the rest of the time a reading that far off is a mistake.
+const GATE_OPTIONS = [
+  [0, 'Off'],
+  [6, '6 (95%)'],
+  [9.21, '9.21 (99%, default)'],
+  [13.8, '13.8 (99.9%)'],
+];
+
+// How the filters treat the authority sensor (estimators.authority, the remote model by default).
+// authorityRecover = how many of its readings in a row must be ignored by the gate before the
+// filter gives up on its own guess and jumps to the authority. 0 = the authority is never ignored.
+const TRUST_OPTIONS = [
+  [3, 'after 3 in a row (default)'],
+  [0, 'always'],
+  [5, 'after 5 in a row'],
+];
+
 /** A labelled hairline slider. onInput gets a Number. */
 export function slider({ label, min, max, step, value, fmt, onInput }) {
   const wrap = document.createElement('label');
@@ -52,9 +70,11 @@ const patchAt = (path, v) => path.reduceRight((acc, k) => ({ [k]: acc }), v);
 
 /**
  * Wire the panel. `getConfig()` returns the world's current config.
- * Returns { sync(config) } to push config values back into the inputs (after reset/seed).
+ * Returns { sync(config) } to push config values back into the inputs (after reset/seed), and
+ * setLive(name, on), which greys out the sliders a live sensor ignores (only Rate still applies).
+ * onRestart() fires when a control restarts the world (a motion change).
  */
-export function buildControls({ world, getConfig, onActive, onCompare }) {
+export function buildControls({ world, getConfig, onActive, onCompare, onRestart = () => {} }) {
   const cfg = getConfig();
   const syncers = [];
 
@@ -89,7 +109,7 @@ export function buildControls({ world, getConfig, onActive, onCompare }) {
   };
   motion.value = cfg.target.motion;
   applyMotion(cfg.target.motion);
-  motion.addEventListener('change', () => { world.setConfig({ target: { motion: motion.value } }); applyMotion(motion.value); });
+  motion.addEventListener('change', () => { world.setConfig({ target: { motion: motion.value } }); applyMotion(motion.value); onRestart(); });
   const speed = slider({
     label: 'Speed', min: 0.5, max: 6, step: 0.1, value: cfg.target.speed, fmt: (v) => `${v.toFixed(1)} m/s`,
     onInput: (v) => world.setConfig({ target: { speed: v } }),
@@ -100,6 +120,7 @@ export function buildControls({ world, getConfig, onActive, onCompare }) {
   // Sensors
   const sensors = document.getElementById('sensors');
   sensors.innerHTML = '<h2>Sensors</h2>';
+  const liveSetters = {};
   for (const [name, s] of Object.entries(cfg.sensors)) {
     const box = document.createElement('div');
     box.className = 'sensor' + (s.enabled ? '' : ' off');
@@ -108,11 +129,12 @@ export function buildControls({ world, getConfig, onActive, onCompare }) {
     const en = checkbox(s.label, s.enabled, (on) => {
       world.setConfig({ sensors: { [name]: { enabled: on } } });
       box.classList.toggle('off', !on);
-      for (const f of fields) f.input.disabled = !on;
+      paintDisabled(on);
     });
     const shape = document.createElement('span');
     shape.className = 'shape';
-    shape.textContent = name === 'slow' ? '■ square on map' : '● circle on map';
+    const shapeText = name === 'slow' ? '■ square on map' : '● circle on map';
+    shape.textContent = shapeText;
     head.append(en.el, shape);
     box.append(head);
     const fields = SENSOR_FIELDS.map((f) => {
@@ -121,11 +143,34 @@ export function buildControls({ world, getConfig, onActive, onCompare }) {
       box.append(sl.el);
       return sl;
     });
+    const liveNote = document.createElement('p');
+    liveNote.className = 'note'; liveNote.hidden = true;
+    // A live remote model only uses Rate (its delay is the real network + GPU). A live local model
+    // also keeps Latency: the driver adds it on top of the real compute time, as a stand-in for the
+    // camera and bus delay on a real robot.
+    const liveKeys = name === 'fast' ? ['rateHz', 'latencyMs'] : ['rateHz'];
+    liveNote.textContent = name === 'fast'
+      ? 'Live: the detector really runs on each frame. Rate and Latency (added to its real compute time) still apply.'
+      : 'Live: delay, noise and misses are real now. Only Rate applies.';
+    box.append(liveNote);
+    const isLive = () => box.classList.contains('live');
+    const paintDisabled = (enabled) => SENSOR_FIELDS.forEach((f, i) => {
+      const simOnly = isLive() && !liveKeys.includes(f.key);
+      fields[i].input.disabled = !enabled || simOnly;
+      fields[i].el.classList.toggle('sim-only', simOnly);
+    });
+    liveSetters[name] = (on) => {
+      box.classList.toggle('live', on);
+      liveNote.hidden = !on;
+      shape.textContent = on ? `${shapeText} · live` : shapeText;
+      paintDisabled(en.input.checked);
+    };
     sensors.append(box);
     syncers.push((c) => {
       const sc = c.sensors[name];
       en.input.checked = sc.enabled; box.classList.toggle('off', !sc.enabled);
-      SENSOR_FIELDS.forEach((f, i) => { fields[i].set(sc[f.key]); fields[i].input.disabled = !sc.enabled; });
+      SENSOR_FIELDS.forEach((f, i) => fields[i].set(sc[f.key]));
+      liveSetters[name](sc.source === 'live');
     });
   }
 
@@ -141,7 +186,68 @@ export function buildControls({ world, getConfig, onActive, onCompare }) {
     tuning.append(sl.el, note);
     syncers.push((c) => sl.set(get(c)));
   }
+
+  // Outlier gate. The Kalman filters know how far off a reading is likely to be (its noise plus
+  // their own uncertainty). gateChi2 is a cut-off on "how surprising is this reading": a reading
+  // past it is ignored. The % is how many honest readings still get through.
+  const gate = document.createElement('label');
+  gate.className = 'field';
+  gate.innerHTML = '<span class="lbl"><span>Outlier gate</span></span>';
+  const gateSel = document.createElement('select');
+  gateSel.id = 'gate';
+  for (const [v, text] of GATE_OPTIONS) gateSel.add(new Option(text, String(v)));
+  const setGate = (v) => {
+    const key = String(v ?? 0);
+    if (![...gateSel.options].some((o) => o.value === key)) gateSel.add(new Option(key, key)); // a value set elsewhere
+    gateSel.value = key;
+  };
+  setGate(cfg.estimators.gateChi2);
+  gateSel.addEventListener('change', () => world.setConfig({ estimators: { gateChi2: Number(gateSel.value) } }));
+  gate.append(gateSel);
+  const gateNote = document.createElement('p');
+  gateNote.className = 'note';
+  gateNote.textContent = 'The two Kalman filters ignore a reading that lands too far from where they expect the target (the % is how many honest readings still get through).';
+  tuning.append(gate, gateNote);
+  syncers.push((c) => setGate(c.estimators.gateChi2));
+
+  // Trust the remote model. The remote model is the "authority": the sensor the filters believe
+  // over their own guess, but only when it keeps saying the same thing. A single far-off answer
+  // is ignored like any other outlier; N ignored answers in a row and the filter resets onto it.
+  const trust = document.createElement('label');
+  trust.className = 'field';
+  trust.innerHTML = '<span class="lbl"><span>Trust the remote model</span></span>';
+  const trustSel = document.createElement('select');
+  trustSel.id = 'trust';
+  for (const [v, text] of TRUST_OPTIONS) trustSel.add(new Option(text, String(v)));
+  const setTrust = (v) => {
+    const key = String(v ?? 0);
+    if (![...trustSel.options].some((o) => o.value === key)) trustSel.add(new Option(`after ${key} in a row`, key));
+    trustSel.value = key;
+  };
+  setTrust(cfg.estimators.authorityRecover);
+  trustSel.addEventListener('change', () => {
+    world.setConfig({ estimators: { authorityRecover: Number(trustSel.value) } });
+    paintTrust(getConfig());
+  });
+  trust.append(trustSel);
+  const trustNote = document.createElement('p');
+  trustNote.className = 'note';
+  const paintTrust = (c) => {
+    const auth = c.estimators.authority;
+    const n = c.estimators.authorityRecover ?? 0;
+    trustSel.disabled = !auth;
+    if (!auth) trustNote.textContent = 'No sensor is the authority right now, so every reading can be ignored.';
+    else if (n === 0) trustNote.textContent = 'Every remote answer is used, even a wrong one. One wrong GPU answer can throw the robot off.';
+    else trustNote.textContent = `One wrong GPU answer gets ignored; ${n === 3 ? 'three' : n === 5 ? 'five' : n} in a row win, so a robot that drifted onto a decoy gets pulled back.`;
+  };
+  paintTrust(cfg);
+  tuning.append(trust, trustNote);
+  syncers.push((c) => { setTrust(c.estimators.authorityRecover); paintTrust(c); });
+
   document.getElementById('panel').append(tuning);
 
-  return { sync(c) { for (const s of syncers) s(c); } };
+  return {
+    sync(c) { for (const s of syncers) s(c); },
+    setLive(name, on) { liveSetters[name]?.(on); },
+  };
 }

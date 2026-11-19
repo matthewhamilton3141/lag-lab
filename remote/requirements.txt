@@ -1,0 +1,9 @@
+# Installed into a venv made with --system-site-packages, so it reuses the box's
+# torch 2.7 + CUDA 12.8 (and torchvision, numpy). setup.sh pins torch, torchvision and
+# numpy to the system versions as constraints so pip can never replace them.
+transformers>=4.50,<5
+pillow>=10           # the system Pillow 9.0 lacks Image.Resampling, which transformers needs
+fastapi>=0.110
+uvicorn>=0.29
+httpx>=0.27          # TestClient + bench/rtt clients
+pytest>=8

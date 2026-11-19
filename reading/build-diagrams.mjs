@@ -189,6 +189,166 @@ D['ladder-rewind'] = svg(680, 230, 'Rewind and replay: each result is applied at
     box(255, 240, 170, 44, 'scripts/bench.mjs', 'npm run bench') + path('M425,262 H470 V226 H545 V148', 'mu', true));
 }
 
+// 12. Split brain: the camera frame ---------------------------------------------------
+// A sketch, not to scale: the decoys are drawn bigger than life so they're readable.
+// This one is a picture of the camera, so it uses the scene's real gray levels (protocol.js
+// SCENE: floor 200, grid 185, ball 30, squares 35, pale balls 150 with a 185 rim) in both
+// themes instead of following the page colours.
+{
+  const g = (v) => `rgb(${v},${v},${v})`;
+  const F = { x: 30, y: 20, w: 400, h: 240 }; // 20 x 12 m at 20 px per m
+  let s = `<rect x="${F.x}" y="${F.y}" width="${F.w}" height="${F.h}" rx="4" style="fill:${g(200)};stroke:currentColor;stroke-width:1.3"/>`;
+  for (let m = 1; m < 20; m++) s += `<line x1="${F.x + m * 20}" y1="${F.y + 1}" x2="${F.x + m * 20}" y2="${F.y + F.h - 1}" style="stroke:${g(185)};stroke-width:1"/>`;
+  for (let m = 1; m < 12; m++) s += `<line x1="${F.x + 1}" y1="${F.y + m * 20}" x2="${F.x + F.w - 1}" y2="${F.y + m * 20}" style="stroke:${g(185)};stroke-width:1"/>`;
+  const squares = [[92, 64], [318, 74], [168, 206], [372, 196], [264, 138]];
+  const pales = [[62, 172], [214, 58], [356, 128], [128, 120]];
+  s += squares.map(([x, y]) => `<rect x="${x - 9}" y="${y - 9}" width="18" height="18" style="fill:${g(35)}"/>`).join('');
+  s += pales.map(([x, y]) => `<circle cx="${x}" cy="${y}" r="10" style="fill:${g(150)};stroke:${g(185)};stroke-width:2"/><circle cx="${x - 3.5}" cy="${y - 3.5}" r="2.5" style="fill:${g(240)}"/>`).join('');
+  // the target: dark ball with a small highlight, near a square on purpose
+  s += `<circle cx="232" cy="160" r="10" style="fill:${g(30)}"/><circle cx="228.5" cy="156.5" r="2.5" style="fill:${g(235)}"/>`;
+  s += line(242, 160, 452, 160, 'mu') + text(458, 156, 'the target: a dark ball') + text(458, 172, 'radius 0.4 m', 'start', 'm s');
+  s += line(381, 196, 452, 216, 'mu') + text(458, 212, '5 dark squares: as dark as the') + text(458, 228, 'ball, about the same area', 'start', 'm s');
+  s += line(366, 128, 452, 96, 'mu') + text(458, 92, '4 pale balls: right shape,') + text(458, 108, 'wrong shade', 'start', 'm s');
+  s += text(F.x, F.y + F.h + 18, '640 × 384 px grayscale = the whole 20 × 12 m world, 32 px per m', 'start', 'm s');
+  D.camera = svg(680, 290, 'Sketch of one camera frame: a dark ball, five dark squares and four pale balls on a light gridded floor', s);
+}
+
+// 13. Split brain: the pipeline ---------------------------------------------------------
+{
+  const box = (x, y, a, b) => rect(x, y, 160, 48, 'box') + text(x + 80, y + 19, a, 'middle') + text(x + 80, y + 35, b, 'middle', 'm s');
+  D.split = svg(680, 290, 'Split brain pipeline: the laptop renders a frame, runs the local detector and sends a PNG through an SSH tunnel to Grounding DINO on the GPU; both answers are injected with their capture time',
+    text(20, 16, 'robot side (the laptop)', 'start', 'm s') + text(660, 16, 'GPU box (Lambda, A10)', 'end', 'm s') +
+    line(460, 6, 460, 36, 'mu dash') + line(460, 122, 460, 280, 'mu dash') +
+    box(20, 30, 'camera frame', 'drawn at capture time t') +
+    box(260, 30, 'PNG encode', '10 per second') +
+    box(500, 30, 'Grounding DINO tiny', 'remote/server.py') +
+    box(20, 130, 'local detector', 'dark blob near the hint') +
+    box(260, 222, 'world.inject', 'measurement taken at t') +
+    arrow(180, 54, 256, 54) +
+    arrow(420, 46, 496, 46) + text(460, 98, 'SSH tunnel', 'middle', 's') + text(460, 112, 'localhost:8765', 'middle', 'm s') +
+    arrow(100, 78, 100, 126) + text(108, 108, '30 per second', 'start', 'm s') +
+    path('M100,178 V246 H256', 'ln', true) + text(108, 206, 'about 40 ms later', 'start', 'm s') +
+    path('M580,78 V246 H424', 'ln', true) + text(572, 140, 'answer:', 'end', 's') + text(572, 156, 'boxes + the same t', 'end', 'm s') +
+    text(340, 206, 'into all five estimators', 'middle', 'm s'));
+}
+
+// 14. Split brain: the latency budget (remote-only run, seed 2, wander, medians) ----------
+// Upload and return are only measured together (the round trip minus the GPU's own time),
+// so they're drawn as two equal, dashed halves of that 39 ms.
+{
+  const TOTAL = 130, RTT = 115, ENC = 10, INF = 76;
+  const UR = RTT - INF, REST = TOTAL - ENC - RTT;
+  const PX = 600 / TOTAL, X0 = 40;
+  const seg = [
+    ['encode', ENC, 'mubox'], ['upload', UR / 2, 'box dash'], ['inference', INF, 'fillbox'],
+    ['return', UR / 2, 'box dash'], ['rest', REST, 'mubox'],
+  ];
+  let s = '', x = X0;
+  const mid = [];
+  for (const [name, v, cls] of seg) {
+    const w = v * PX;
+    s += `<rect x="${x.toFixed(1)}" y="70" width="${w.toFixed(1)}" height="34" class="${cls}"/>`;
+    mid.push([name, x + w / 2, v]);
+    x += w;
+  }
+  // labels: wide segments inside, the two thin ones with leader lines
+  const [enc, up, inf, ret, rest] = mid;
+  s += line(enc[1], 66, enc[1] + 18, 50, 'mu') + text(enc[1] + 20, 48, `encode ${ENC}`);
+  s += text(up[1], 92, 'upload', 'middle', 's');
+  s += `<text x="${inf[1].toFixed(1)}" y="92" text-anchor="middle" class="s" style="fill:var(--bg)">inference ${INF}</text>`;
+  s += text(ret[1], 92, 'return', 'middle', 's');
+  s += line(rest[1], 66, rest[1] - 18, 50, 'mu') + text(rest[1] - 20, 48, `tick wait ≈ ${REST}`, 'end');
+  // round-trip brace
+  const r0 = X0 + ENC * PX, r1 = X0 + (ENC + RTT) * PX;
+  s += line(r0, 30, r1, 30, 'ln', ' marker-start="url(#ah)" marker-end="url(#ah)"') + text((r0 + r1) / 2, 22, `round trip ${RTT} ms (upload + return together: ${UR})`, 'middle', 's');
+  // axis
+  s += line(X0, 116, X0 + 600, 116, 'mu');
+  for (const t of [0, 25, 50, 75, 100]) s += line(X0 + t * PX, 116, X0 + t * PX, 121, 'mu') + text(X0 + t * PX, 136, String(t), 'middle', 'm s');
+  s += line(X0 + 600, 116, X0 + 600, 121, 'mu');
+  s += text(X0 + 600, 136, `${TOTAL} ms`, 'end', 's');
+  s += text(X0, 162, `capture → arrival in the world: ${TOTAL} ms (median)`, 'start', '');
+  D.budget = svg(680, 180, `Latency budget: encode ${ENC} ms, upload and return ${UR} ms together, GPU inference ${INF} ms, tick wait about ${REST} ms, total ${TOTAL} ms`, s);
+}
+
+// 15. Split brain: the lock-on loop ---------------------------------------------------------
+{
+  const box = (x, y, a, b) => rect(x, y, 220, 52, 'box') + text(x + 110, y + 21, a, 'middle') + text(x + 110, y + 38, b, 'middle', 'm s');
+  D.lockon = svg(680, 230, 'Lock-on feedback loop: the estimate sets the hint, the detector picks the square near the hint, its readings pull the estimate onto the square',
+    box(60, 20, 'the robot’s estimate', 'drifts a little toward a square') +
+    box(400, 20, 'the hint for the next frame', 'search within 3 m of the estimate') +
+    box(400, 122, 'nearest dark blob', 'is now the square, not the ball') +
+    box(60, 122, '30 readings a second', 'all of them on the square') +
+    arrow(280, 46, 396, 46) + arrow(510, 72, 510, 118) + arrow(400, 148, 284, 148) + arrow(170, 122, 170, 76) +
+    text(340, 104, 'each lap makes it worse', 'middle', 'm') +
+    text(340, 206, 'The only thing pulling the other way: the GPU’s answers, 10 a second.', 'middle', 's'));
+}
+
+// 16. Split brain: the gate --------------------------------------------------------------
+// 100 px per m. Prediction at (190, 125). S = 0.10 m^2 (local sigma 0.30 m, P = 0.01 m^2):
+// one typical gap sqrt(S) = 0.32 m, gate edge sqrt(9.21 * 0.10) = 0.96 m.
+{
+  const cx = 190, cy = 125;
+  D.gate = svg(680, 250, 'The gate: readings within about 0.96 m of the prediction are kept, a reading 1.5 m away is rejected',
+    `<circle cx="${cx}" cy="${cy}" r="96" class="ln dash"/>` +
+    `<circle cx="${cx}" cy="${cy}" r="32" class="mu dot"/>` +
+    `<circle cx="${cx}" cy="${cy}" r="4" class="fill"/>` +
+    text(cx, cy + 50, 'prediction', 'middle', 's') +
+    // honest reading, 0.40 m away
+    ring(cx + 28, cy - 28, 4.5) + line(cx + 32, cy - 32, cx + 106, cy - 63, 'mu') + text(cx + 110, cy - 64, 'honest, 0.40 m off', 'start', 's') +
+    // square reading, 1.5 m away
+    rect(cx + 150 - 7, cy - 7, 14, 14, 'fillbox') + text(cx + 158, cy - 16, 'square, 1.5 m off', 'middle', 's') +
+    line(cx + 4, cy, cx + 140, cy, 'mu', ' marker-end="url(#ah)"') + text(cx + 66, cy + 16, 'v', 'middle', 's') +
+    text(cx, 18, 'gate edge: 0.96 m', 'middle', 's') + line(cx, 24, cx, cy - 97, 'mu') +
+    text(cx - 50, 236, 'dotted: typical spread per direction, √S ≈ 0.32 m', 'start', 'm s') +
+    text(420, 44, 'v = reading − prediction', 'start', 'm s') + text(420, 70, 'keep if d² = |v|² / S ≤ 9.21') +
+    text(420, 100, 'honest: 0.40² / 0.10 = 1.6', 'start', 's') + text(420, 118, 'kept', 'start', 'm s') +
+    text(420, 148, 'square: 1.5² / 0.10 = 22.5', 'start', 's') + text(420, 166, 'rejected', 'start', 'm s') +
+    text(420, 196, 'S = 0.30² + P = 0.09 + 0.01', 'start', 'm s'));
+}
+
+// 17. Split brain: the authority wins by persistence -------------------------------------
+// Three lanes of GPU answers, 100 ms apart. Filled = used; hollow = ignored by the gate, with
+// the "ignored in a row" counter above it. On the 3rd in a row the filter resets onto that answer.
+{
+  const X0 = 236, DX = 58;
+  const ax = (i) => X0 + i * DX;
+  const lanes = [
+    { y: 58, a: 'One wrong GPU answer', b: 'a pale ball, once', pat: 'uuguuuuu', resets: {} },
+    { y: 148, a: 'The filter drifted', b: 'onto a square; GPU right', pat: 'uugggu' + 'uu', resets: { 4: 'reset onto it' } },
+    { y: 238, a: 'The GPU repeats a mistake', b: '3 in a row on a pale ball', pat: 'uugggggg', resets: { 4: 'reset onto the decoy', 7: 'reset back' } },
+  ];
+  let s = '';
+  for (const L of lanes) {
+    s += line(X0 - 24, L.y, ax(7) + 24, L.y, 'mu');
+    s += text(20, L.y - 3, L.a) + text(20, L.y + 13, L.b, 'start', 'm s');
+    let run = 0;
+    for (let i = 0; i < 8; i++) {
+      const c = L.pat[i];
+      if (c === 'g') {
+        run++;
+        s += ring(ax(i), L.y, 6) + text(ax(i), L.y - 13, String(run), 'middle', 'm s');
+        if (L.resets[i]) {
+          s += line(ax(i), L.y + 9, ax(i), L.y + 20, 'ln') + text(ax(i), L.y + 33, L.resets[i], 'middle', 's');
+          run = 0;
+        }
+      } else {
+        run = 0;
+        s += dot(ax(i), L.y, 5);
+      }
+    }
+  }
+  // lane 2: what the 3-in-a-row wait costs
+  s += line(ax(2) - 8, 120, ax(4) + 8, 120, 'mu', ' marker-start="url(#ah)" marker-end="url(#ah)"') + text(ax(3), 113, 'still wrong for 3 answers: 200 ms', 'middle', 'm s');
+  // lane 3: which object the GPU was looking at
+  s += line(ax(2) - 8, 210, ax(4) + 8, 210, 'mu', ' marker-start="url(#ah)" marker-end="url(#ah)"') + text(ax(3), 203, 'GPU on the pale ball', 'middle', 'm s');
+  s += line(ax(5) - 8, 210, ax(7) + 8, 210, 'mu', ' marker-start="url(#ah)" marker-end="url(#ah)"') + text(ax(6), 203, 'GPU right again', 'middle', 'm s');
+  // legend
+  s += dot(X0 - 4, 300, 5) + text(X0 + 8, 304, 'used', 'start', 's');
+  s += ring(X0 + 62, 300, 6) + text(X0 + 74, 304, 'ignored by the gate (number: how many in a row)', 'start', 's');
+  D.persist = svg(680, 316, 'The authority wins by persistence: one wrong GPU answer is ignored and the count goes back to 0; three ignored answers in a row reset the filter onto the GPU, which pulls back a drifted filter but also snaps onto a decoy the GPU keeps seeing',
+    s);
+}
+
 // Write ------------------------------------------------------------------------------
 let html = await readFile(file, 'utf8');
 let n = 0;

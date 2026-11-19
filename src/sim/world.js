@@ -5,6 +5,8 @@
 // One tick:
 //   1. t += TICK_MS, the target moves (truth at t)
 //   2. each enabled sensor may capture truth at t -> goes "in flight"
+//      (a sensor with source 'live' captures nothing; measurements queued with
+//      world.inject() since the last step are stamped tArrive = t and join here)
 //   3. every in-flight measurement with tArrive <= t is delivered to EVERY estimator,
 //      sorted by (tArrive, id) — all estimators see the identical stream
 //   4. each robot steps toward its own estimator's estimate at t
@@ -26,8 +28,9 @@ export function createWorld(patch) {
   let config = mergeConfig(DEFAULTS, patch ?? {});
   const getConfig = () => config;
   let pointer = null;
+  const taps = new Set(); // world.tap() listeners, kept across restarts
 
-  let t, target, sensors, estimators, robots, inFlight, recent, trail;
+  let t, target, sensors, estimators, robots, inFlight, recent, trail, injected;
   let ids, winQ, winHead, winSum, winCount, series, lastErr, lastChase, lastEst;
 
   function build() {
@@ -43,6 +46,7 @@ export function createWorld(patch) {
       robots[id] = createRobot(getConfig);
     }
     inFlight = [];
+    injected = [];        // world.inject() since the last step, delivered on the next one
     recent = [];
     trail = [];
     winQ = [];            // per tick: { t, e2: {id: number|null} }
@@ -73,6 +77,10 @@ export function createWorld(patch) {
       const m = s.capture(t, truth);
       if (m) inFlight.push(m);
     }
+    if (injected.length) {
+      for (const m of injected) inFlight.push({ ...m, tArrive: t });
+      injected = [];
+    }
 
     // Deliver arrivals in (tArrive, id) order.
     const arrived = [];
@@ -83,6 +91,7 @@ export function createWorld(patch) {
     for (const m of arrived) {
       for (const id of ESTIMATOR_IDS) estimators[id].onMeasurement(m, t);
       recent.push(m);
+      for (const l of taps) l.onDeliver?.({ ...m }, t);
     }
     while (recent.length && recent[0].tArrive < t - RECENT_MS) recent.shift();
 
@@ -104,6 +113,8 @@ export function createWorld(patch) {
       for (const id of ESTIMATOR_IDS) if (old[id] !== null) { winSum[id] -= old[id]; winCount[id]--; }
     }
     if (winHead > 4096) { winQ = winQ.slice(winHead); winHead = 0; }
+
+    for (const l of taps) l.onStep?.(t, { x: truth.x, y: truth.y });
 
     if (t % SERIES_EVERY_MS === 0) {
       series.t.push(t);
@@ -182,7 +193,48 @@ export function createWorld(patch) {
     sample() {
       return { t, err: { ...lastErr }, chase: { ...lastChase } };
     },
+    /**
+     * Queue a measurement taken at tCapture (world ms, <= t) by a live sensor
+     * (src/live/protocol.js). The world assigns its id now and delivers it to every
+     * estimator on the NEXT step(), with tArrive = that step's t. Returns the id.
+     * Throws on a capture time in the future or a malformed measurement.
+     */
+    inject({ sensor, tCapture, x, y, sigma } = {}) {
+      if (!SENSOR_NAMES.includes(sensor)) throw new Error(`inject: unknown sensor "${sensor}"`);
+      if (!Number.isFinite(tCapture)) throw new Error('inject: tCapture must be a number');
+      if (tCapture > t) throw new Error(`inject: tCapture ${tCapture} is after world t ${t}`);
+      if (!Number.isFinite(x) || !Number.isFinite(y)) throw new Error('inject: x and y must be numbers');
+      const s = Number.isFinite(sigma) && sigma > 0 ? sigma : defaultSigma(config, sensor);
+      const id = ++ids.value;
+      injected.push({ id, sensor, tCapture, tArrive: null, x, y, sigma: s });
+      return id;
+    },
+    /**
+     * Listen to the world without changing it (for recordings, src/sim/recording.js).
+     *   listener.onDeliver(m, t)   each measurement as it is handed to the estimators,
+     *                              in delivery order (a copy; t = this step's time)
+     *   listener.onStep(t, truth)  once per step, after delivery, truth = { x, y } at t
+     * Both are optional. Returns a function that removes the listener.
+     */
+    tap(listener) {
+      taps.add(listener);
+      return () => taps.delete(listener);
+    },
+    /**
+     * Cheap per-tick read for the live driver (not part of the UI contract):
+     * t, truth now, the active estimator's estimate (or null) and a config copy.
+     */
+    peek() {
+      const est = lastEst[config.active] ?? null;
+      return { t, truth: target.state(), est: est ? { ...est } : null, config: structuredClone(config) };
+    },
   };
+}
+
+function defaultSigma(config, sensor) {
+  const live = config.live ?? {};
+  const s = sensor === 'slow' ? live.remoteSigmaM : live.localSigmaM;
+  return Number.isFinite(s) && s > 0 ? s : config.sensors[sensor].noiseM;
 }
 
 function dist(a, b) {

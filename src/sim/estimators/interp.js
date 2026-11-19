@@ -52,7 +52,7 @@ export function createInterp(getConfig) {
         sigma: Math.max(a.sigma, b.sigma),
       };
     },
-    stats: () => ({ rewinds: 0, replayed: 0, dropped: 0 }),
+    stats: () => ({ rewinds: 0, replayed: 0, dropped: 0, gated: 0, recoveries: 0 }), // no filter, nothing to gate or recover
     reset() {
       buf = [];
     },

@@ -82,6 +82,7 @@ button, input, select { font: inherit; color: inherit; }
   display: flex; flex-wrap: wrap; gap: 6px 16px; font-size: 12px; color: var(--ink-2);
 }
 .key span { display: inline-flex; align-items: center; gap: 6px; }
+.key span[hidden] { display: none; }
 .key svg { overflow: visible; }
 
 .chart-wrap { border: 1px solid var(--line); padding: 10px 10px 6px; }
@@ -195,3 +196,53 @@ input[type="range"]:disabled { opacity: 0.35; cursor: default; }
 
 #smoke { display: none; }
 body[data-smoke] #smoke { display: block; padding: 12px 20px; margin: 0; font-family: inherit; }
+
+/* Disabled buttons (speed is locked to 1x while live) */
+.btn:disabled { opacity: 0.35; cursor: default; }
+.btn:disabled:hover { background: transparent; color: inherit; }
+.speed-note { margin-left: 4px; max-width: 30ch; line-height: 1.3; }
+
+/* Sliders a live sensor ignores */
+.sensor .field.sim-only { opacity: 0.35; }
+
+/* Live panel */
+.line-input {
+  width: 100%; border: none; border-bottom: 1px solid var(--ink-3); background: transparent;
+  padding: 4px 2px; color: var(--ink); outline: none; border-radius: 0; min-width: 0;
+}
+.line-input:focus { border-bottom-color: var(--ink); }
+.line-input::placeholder { color: var(--ink-3); }
+#live .status { color: var(--ink-2); font-size: 12.5px; min-width: 0; overflow-wrap: anywhere; }
+.live-error {
+  border: 1px solid var(--ink); padding: 10px; display: flex; flex-direction: column; gap: 10px;
+}
+.live-error[hidden], .live-body[hidden] { display: none; }
+.live-body { display: flex; flex-direction: column; gap: 14px; }
+.live-error .msg { margin: 0; font-weight: 500; overflow-wrap: anywhere; }
+.cmd-row { display: flex; align-items: flex-start; gap: 8px; }
+.cmd {
+  flex: 1; min-width: 0; font-family: inherit; font-size: 12.5px; background: var(--panel);
+  border: 1px solid var(--line); padding: 6px 8px; overflow-wrap: anywhere; user-select: all;
+}
+.cam { margin: 0; display: flex; flex-direction: column; gap: 6px; }
+.cam-box { position: relative; border: 1px solid var(--line); background: var(--panel); aspect-ratio: 640 / 384; }
+#cam { display: block; width: 100%; height: 100%; image-rendering: auto; }
+.cam-empty {
+  position: absolute; inset: 0; display: grid; place-items: center; padding: 12px; text-align: center;
+  font-size: 12px; color: var(--ink-3); background: var(--panel);
+}
+.cam-empty[hidden] { display: none; }
+.cam figcaption { display: flex; flex-direction: column; gap: 1px; font-size: 12px; color: var(--ink-2); }
+.live-stats table { font-size: 12.5px; }
+.live-stats td, .live-stats th { padding: 3px 0; }
+.live-stats td:first-child { color: var(--ink-2); padding-left: 0; }
+.live-stats tr:not(.active) td:first-child { padding-left: 0; }
+.live-stats tr.head th { text-align: left; font-weight: 600; color: var(--ink); padding-top: 10px; font-size: 12.5px; }
+.live-stats tr.head th:last-child { text-align: right; font-weight: 500; color: var(--ink-2); }
+.live-stats tr:first-child th { padding-top: 0; }
+.live-stats .note { margin-top: 6px; overflow-wrap: anywhere; }
+
+/* Live: where the local model searches */
+.hint-field .seg { display: flex; }
+.hint-field .seg .btn { flex: 1; padding: 5px 8px; font-size: 12.5px; }
+.hint-field .note { margin-top: 2px; }

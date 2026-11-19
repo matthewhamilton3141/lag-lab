@@ -1,0 +1,210 @@
+// What the robot's camera sees: a top-down 8-bit grayscale frame of the whole world,
+// drawn exactly as FRAME and SCENE in protocol.js describe. Pure JS, runs in node
+// and the browser. remote/scene.py is its numpy twin (same spec, its own rng).
+//
+// The static layer (floor noise, grid, distractors) depends only on the seed, so it
+// is built once per seed and cached. Each frame only adds the target's shadow, the
+// target ball and fresh pixel noise.
+
+import { FRAME, SCENE } from './protocol.js';
+import { streamFor, deriveSeed } from '../sim/rng.js';
+
+const W = FRAME.width;
+const H = FRAME.height;
+const PX = FRAME.pxPerM;
+const W_M = W / PX; // 20 m
+const H_M = H / PX; // 12 m
+
+const cache = new Map(); // seed -> { layout, base: Float32Array }
+const CACHE_MAX = 4;
+
+/**
+ * Distractor positions for a seed (meters). reach = radius of a circle that holds it.
+ * @returns {{seed:number, distractors:{kind:'square'|'pale', x:number, y:number, size:number, reach:number}[]}}
+ */
+export function sceneLayout(seed = 1) {
+  const { layout } = staticFor(seed);
+  return { seed: layout.seed, distractors: layout.distractors.map((d) => ({ ...d })) };
+}
+
+/**
+ * Render one camera frame.
+ * @param {{seed?:number, t?:number, x:number, y:number, noise?:boolean}} opts
+ *   x, y: the target's true position in meters at the capture instant.
+ *   t: capture time in ms; together with the seed it picks this frame's pixel noise,
+ *   so the same (seed, t, x, y) always gives the same pixels.
+ * @returns {{width:number, height:number, data:Uint8Array}} row-major gray, 0 = black
+ */
+export function renderFrame({ seed = 1, t = 0, x, y, noise = true } = {}) {
+  const { base } = staticFor(seed);
+  const img = new Float32Array(base); // copy
+  const tg = SCENE.target;
+  if (Number.isFinite(x) && Number.isFinite(y)) {
+    drawShadow(img, x, y);
+    drawBall(img, x, y, tg.radiusM, tg.bodyGray, tg.rimGray, tg.highlightGray);
+  }
+  // Writing through a clamped view rounds and clamps to 0..255 natively.
+  const out = new Uint8ClampedArray(W * H);
+  const data = new Uint8Array(out.buffer);
+  if (noise && SCENE.pixelNoiseSd > 0) {
+    // Approximately gaussian: the sum of the four bytes of one 32-bit draw
+    // (Irwin-Hall, n = 4), scaled to pixelNoiseSd. One rng call per pixel.
+    // The stream is mulberry32 (as in rng.js) seeded from deriveSeed(seed, 'scene:noise:<t>'),
+    // inlined here because it runs 245 760 times per frame.
+    let st = deriveSeed(seed >>> 0, `scene:noise:${Math.round(t)}`) || 0x9e3779b9;
+    const k = SCENE.pixelNoiseSd / Math.sqrt((4 * (256 * 256 - 1)) / 12);
+    for (let i = 0; i < data.length; i++) {
+      st = (st + 0x6d2b79f5) | 0;
+      let u = st;
+      u = Math.imul(u ^ (u >>> 15), u | 1);
+      u ^= u + Math.imul(u ^ (u >>> 7), u | 61);
+      u = (u ^ (u >>> 14)) >>> 0;
+      const s = (u & 255) + ((u >>> 8) & 255) + ((u >>> 16) & 255) + (u >>> 24) - 510;
+      out[i] = img[i] + s * k;
+    }
+  } else {
+    out.set(img);
+  }
+  return { width: W, height: H, data };
+}
+
+// ---------------------------------------------------------------- static layer
+
+function staticFor(seed) {
+  const key = seed >>> 0;
+  let hit = cache.get(key);
+  if (hit) return hit;
+  const rng = streamFor(key, 'scene');
+  const base = buildFloor(rng);
+  const distractors = place(rng);
+  const d = SCENE.distractors;
+  for (const o of distractors) {
+    if (o.kind === 'square') drawSquare(base, o.x, o.y, o.size, d.squares.gray);
+    else drawBall(base, o.x, o.y, o.size, d.paleBalls.bodyGray, d.paleBalls.rimGray, d.paleBalls.highlightGray);
+  }
+  hit = { layout: { seed: key, distractors }, base };
+  if (cache.size >= CACHE_MAX) cache.delete(cache.keys().next().value);
+  cache.set(key, hit);
+  return hit;
+}
+
+function buildFloor(rng) {
+  const f = SCENE.floor;
+  const cell = f.noiseScaleM;
+  const nx = Math.ceil(W_M / cell) + 2;
+  const ny = Math.ceil(H_M / cell) + 2;
+  const lat = new Float32Array(nx * ny);
+  for (let i = 0; i < lat.length; i++) lat[i] = rng.next() * 2 - 1;
+  const img = new Float32Array(W * H);
+  for (let py = 0; py < H; py++) {
+    const gy = (py + 0.5) / PX / cell;
+    const iy = Math.floor(gy);
+    const fy = gy - iy;
+    const sy = fy * fy * (3 - 2 * fy);
+    for (let px = 0; px < W; px++) {
+      const gx = (px + 0.5) / PX / cell;
+      const ix = Math.floor(gx);
+      const fx = gx - ix;
+      const sx = fx * fx * (3 - 2 * fx);
+      const a = lat[iy * nx + ix], b = lat[iy * nx + ix + 1];
+      const c = lat[(iy + 1) * nx + ix], d = lat[(iy + 1) * nx + ix + 1];
+      const top = a + (b - a) * sx;
+      const bot = c + (d - c) * sx;
+      img[py * W + px] = f.base + f.noiseAmp * (top + (bot - top) * sy);
+    }
+  }
+  const step = Math.round(f.gridEveryM * PX);
+  for (let py = 0; py < H; py++) {
+    for (let px = 0; px < W; px++) {
+      if (px % step === 0 || py % step === 0) img[py * W + px] = f.gridGray;
+    }
+  }
+  return img;
+}
+
+function place(rng) {
+  const d = SCENE.distractors;
+  const margin = d.marginM;
+  const want = [
+    ...Array.from({ length: d.squares.count }, () => ['square', d.squares.sideM]),
+    ...Array.from({ length: d.paleBalls.count }, () => ['pale', d.paleBalls.radiusM]),
+  ];
+  const placed = [];
+  for (const [kind, size] of want) {
+    const reach = kind === 'square' ? size * Math.SQRT1_2 : size;
+    let ok = false;
+    for (let tries = 0; tries < 10000 && !ok; tries++) {
+      const x = margin + reach + rng.next() * (W_M - 2 * (margin + reach));
+      const y = margin + reach + rng.next() * (H_M - 2 * (margin + reach));
+      if (placed.every((p) => Math.hypot(x - p.x, y - p.y) - reach - p.reach >= margin)) {
+        placed.push({ kind, x, y, size, reach });
+        ok = true;
+      }
+    }
+    if (!ok) throw new Error('scene: could not place distractors');
+  }
+  return placed;
+}
+
+// ---------------------------------------------------------------- primitives
+
+/** Box of pixel indices around a centre (pixels) with a radius (pixels), clipped. */
+function box(cx, cy, r) {
+  return {
+    x0: Math.max(0, Math.floor(cx - r - 2)), x1: Math.min(W, Math.floor(cx + r + 3)),
+    y0: Math.max(0, Math.floor(cy - r - 2)), y1: Math.min(H, Math.floor(cy + r + 3)),
+  };
+}
+
+const cover = (dist, r) => Math.min(1, Math.max(0, r - dist + 0.5)); // 1 px anti-aliased edge
+
+/** Dark-to-rim shading toward the bottom-right plus a specular spot (SCENE.target). */
+function drawBall(img, xm, ym, rm, body, rim, highlight) {
+  const cx = xm * PX, cy = ym * PX, r = rm * PX;
+  const hx = cx - 0.35 * r, hy = cy - 0.35 * r, hr = 0.25 * r;
+  const { x0, x1, y0, y1 } = box(cx, cy, r);
+  for (let py = y0; py < y1; py++) {
+    for (let px = x0; px < x1; px++) {
+      const dx = px + 0.5 - cx, dy = py + 0.5 - cy;
+      const d = Math.hypot(dx, dy);
+      const cov = cover(d, r);
+      if (cov <= 0) continue;
+      const along = (dx + dy) / (Math.SQRT2 * r);
+      const tt = Math.min(1, Math.max(0, 0.5 * Math.min(d / r, 1) + 0.5 * along));
+      let shade = body + (rim - body) * tt;
+      const hcov = cover(Math.hypot(px + 0.5 - hx, py + 0.5 - hy), hr);
+      shade += (highlight - shade) * hcov;
+      const i = py * W + px;
+      img[i] += (shade - img[i]) * cov;
+    }
+  }
+}
+
+/** Soft shadow under the target: full strength inside 0.6 r, linear to 0 at r. */
+function drawShadow(img, xm, ym) {
+  const s = SCENE.target.shadow;
+  const r = SCENE.target.radiusM * s.radiusScale * PX;
+  const cx = (xm + s.dxM) * PX, cy = (ym + s.dyM) * PX;
+  const { x0, x1, y0, y1 } = box(cx, cy, r);
+  for (let py = y0; py < y1; py++) {
+    for (let px = x0; px < x1; px++) {
+      const d = Math.hypot(px + 0.5 - cx, py + 0.5 - cy);
+      const a = Math.min(1, Math.max(0, (r - d) / (0.4 * r)));
+      if (a > 0) img[py * W + px] -= s.darken * a;
+    }
+  }
+}
+
+function drawSquare(img, xm, ym, side, gray) {
+  const half = (side * PX) / 2;
+  const cx = xm * PX, cy = ym * PX;
+  const { x0, x1, y0, y1 } = box(cx, cy, half);
+  for (let py = y0; py < y1; py++) {
+    for (let px = x0; px < x1; px++) {
+      const cov = cover(Math.abs(px + 0.5 - cx), half) * cover(Math.abs(py + 0.5 - cy), half);
+      if (cov <= 0) continue;
+      const i = py * W + px;
+      img[i] += (gray - img[i]) * cov;
+    }
+  }
+}

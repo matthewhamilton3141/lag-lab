@@ -30,6 +30,7 @@
             <button class="btn on" type="button" data-speed="1">1×</button>
             <button class="btn" type="button" data-speed="4">4×</button>
           </span>
+          <span class="note speed-note" id="speed-note" hidden>1× only while live: network and GPU delay is wall-clock time.</span>
         </div>
         <div class="row">
           <button class="btn" id="reset" type="button">Reset</button>
@@ -50,7 +51,7 @@
       <div class="table-scroll">
         <table id="table">
           <thead>
-            <tr><th>Estimator</th><th>Error now</th><th>RMSE 10 s</th><th>Chase gap</th><th>Rewinds</th><th>Dropped</th></tr>
+            <tr><th>Estimator</th><th>Error now</th><th>RMSE 10 s</th><th>Chase gap</th><th>Rewinds</th><th>Dropped</th><th title="Readings the outlier gate ignored">Gated</th><th title="Times a filter jumped back onto the remote model after several of its answers in a row were ignored">Recoveries</th></tr>
           </thead>
           <tbody></tbody>
         </table>
@@ -77,6 +78,8 @@
         </div>
         <p class="note" id="pointer-note" hidden>Move or drag on the map to steer the target.</p>
       </div>
+
+      <div class="group" id="live"></div>
 
       <div class="group" id="sensors"></div>
     </aside>

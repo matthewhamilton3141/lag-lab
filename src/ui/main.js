@@ -1,15 +1,21 @@
 // Lag Lab UI entry: builds the world, the panel, and the animation loop.
 // ?compare start with Compare all on;  ?at=<ms> fast-forward the sim on load;  ?theme=light|dark force a theme (not saved)
 // ?smoke headless self-check: advance 5 s, render, write PASS/FAIL into body[data-smoke] and <pre id="smoke">
+// ?smoke=live live self-check: both sensors live against ?remote (default http://localhost:8766) for ~6 s of real time
+// ?remote=<url> prefill the live server URL;  ?live=remote|local|both start with those live models on
 import { ESTIMATOR_IDS, TICK_MS } from '../contracts.js';
 import { createWorldRenderer } from './draw-world.js';
 import { createChartRenderer } from './draw-chart.js';
 import { createTable } from './table.js';
 import { buildControls } from './controls.js';
 import { invalidateTheme } from './style.js';
+import { buildLivePanel } from './live.js';
+import { PROTOCOL } from '../live/protocol.js';
 
 const params = new URLSearchParams(location.search);
 const SMOKE = params.has('smoke');
+const SMOKE_LIVE = params.get('smoke') === 'live';
+const LIVE_SMOKE_MS = 6000;
 const MAX_TICKS_PER_FRAME = 40; // 400 ms of sim per frame at most; a background tab won't spiral
 
 const $ = (id) => document.getElementById(id);
@@ -35,21 +41,34 @@ async function boot() {
 
   const ui = { playing: !SMOKE, speed: 1, compare: params.has('compare') };
   $('compare').checked = ui.compare;
+  let live = null;
   const controls = buildControls({
     world,
     getConfig: () => world.view().config,
     onActive: () => render(true),
     onCompare: (on) => { ui.compare = on; render(true); },
+    onRestart: () => live?.restart(),
   });
+  const remoteParam = params.get('remote');
+  live = buildLivePanel({
+    world, controls,
+    url: SMOKE_LIVE ? (remoteParam || 'http://localhost:8766') : remoteParam,
+    remember: !SMOKE,
+    onModeChange: (on) => lockSpeed(on),
+  });
+  await live.ready;
 
   let lastTable = -Infinity;
   function render(force = false) {
     const view = world.view();
-    worldR.draw(view, { compare: ui.compare });
+    const liveFlight = live.inFlight();
+    worldR.draw(view, { compare: ui.compare, liveInFlight: liveFlight });
     chartR.draw(view);
+    live.drawCamera();
     const now = performance.now();
     if (force || now - lastTable > 120) { table.update(view); lastTable = now; }
-    $('hud').textContent = `${(view.t / 1000).toFixed(1)} s · ${view.inFlight.length} in flight${ui.playing ? '' : ' · paused'}`;
+    const n = view.inFlight.length + liveFlight.length;
+    $('hud').textContent = `${(view.t / 1000).toFixed(1)} s · ${n} in flight${live.anyLive() ? ' · live' : ''}${ui.playing ? '' : ' · paused'}`;
     return view;
   }
 
@@ -57,12 +76,23 @@ async function boot() {
   const play = $('play');
   const setPlaying = (on) => { ui.playing = on; play.textContent = on ? 'Pause' : 'Play'; play.classList.toggle('on', !on); render(true); };
   play.addEventListener('click', () => setPlaying(!ui.playing));
-  $('step').addEventListener('click', () => { if (ui.playing) setPlaying(false); world.step(); render(true); });
-  for (const b of $('speed').querySelectorAll('button')) {
-    b.addEventListener('click', () => {
-      ui.speed = Number(b.dataset.speed);
-      for (const o of $('speed').querySelectorAll('button')) o.classList.toggle('on', o === b);
-    });
+  // Every world.step() is followed by exactly one live.tick(), so the driver sees each tick once.
+  const step = () => { world.step(); live.tick(); };
+  $('step').addEventListener('click', () => { if (ui.playing) setPlaying(false); step(); render(true); });
+  const speedBtns = [...$('speed').querySelectorAll('button')];
+  const setSpeed = (v) => {
+    ui.speed = v;
+    for (const o of speedBtns) o.classList.toggle('on', Number(o.dataset.speed) === v);
+  };
+  for (const b of speedBtns) b.addEventListener('click', () => { if (!b.disabled) setSpeed(Number(b.dataset.speed)); });
+  // Live answers take real milliseconds, so the sim clock must run at wall-clock speed while anything is live.
+  let speedBeforeLive = null;
+  function lockSpeed(on) {
+    if (on && speedBeforeLive === null) { speedBeforeLive = ui.speed; setSpeed(1); }
+    if (!on && speedBeforeLive !== null) { setSpeed(speedBeforeLive); speedBeforeLive = null; }
+    for (const b of speedBtns) b.disabled = on && Number(b.dataset.speed) !== 1;
+    $('speed-note').hidden = !on;
+    for (const k of document.querySelectorAll('#key [data-live]')) k.hidden = !on;
   }
   const seed = $('seed');
   seed.value = world.view().config.seed;
@@ -70,6 +100,7 @@ async function boot() {
     const s = Math.max(0, Math.floor(Number(seed.value) || 0));
     seed.value = s;
     world.reset(s);
+    live.restart();
     controls.sync(world.view().config);
     render(true);
   };
@@ -90,23 +121,104 @@ async function boot() {
   window.addEventListener('resize', () => render(true));
   document.addEventListener('ui:theme', () => render(true));
 
-  if (SMOKE) return smoke(world, render);
-
-  // Animation loop: real elapsed time × speed, in whole ticks.
-  let last = performance.now(), acc = 0;
-  function frame(now) {
-    const dt = Math.min(now - last, 250);
-    last = now;
-    if (ui.playing) {
-      acc += dt * ui.speed;
-      let n = Math.floor(acc / TICK_MS);
-      if (n > MAX_TICKS_PER_FRAME) { n = MAX_TICKS_PER_FRAME; acc = 0; } else acc -= n * TICK_MS;
-      for (let i = 0; i < n; i++) world.step();
-    }
-    render();
-    requestAnimationFrame(frame);
+  const startLive = params.get('live');
+  if (!SMOKE && startLive) {
+    if (startLive === 'remote' || startLive === 'both') live.setSource('slow', true);
+    if (startLive === 'local' || startLive === 'both') live.setSource('fast', true);
   }
-  requestAnimationFrame(frame);
+
+  // Animation loop: real elapsed time × speed, in whole ticks (one live.tick() per tick, not per frame).
+  // The live smoke drives frames from a timer: headless Chrome under --virtual-time-budget never fires rAF.
+  function startLoop({ timer = false } = {}) {
+    const next = timer ? (fn) => setTimeout(() => fn(performance.now()), 16) : requestAnimationFrame;
+    let last = performance.now(), acc = 0;
+    function frame(now) {
+      const dt = Math.min(now - last, 250);
+      last = now;
+      if (ui.playing) {
+        acc += dt * ui.speed;
+        let n = Math.floor(acc / TICK_MS);
+        if (n > MAX_TICKS_PER_FRAME) { n = MAX_TICKS_PER_FRAME; acc = 0; } else acc -= n * TICK_MS;
+        for (let i = 0; i < n; i++) step();
+      }
+      render();
+      next(frame);
+    }
+    next(frame);
+  }
+
+  if (SMOKE_LIVE) return smokeLive(world, live, render, () => { setPlaying(true); startLoop({ timer: true }); });
+  if (SMOKE) return smoke(world, render);
+  startLoop();
+}
+
+/**
+ * Live self-check. Both sensors live against the URL in the panel, run the normal loop at 1×
+ * for LIVE_SMOKE_MS of real time, then require: remote answered > 0, local hits > 0,
+ * nothing threw, and the camera canvas has non-blank pixels. The loop keeps running after.
+ */
+async function smokeLive(world, live, render, start) {
+  const problems = [];
+  const thrown = [];
+  const onErr = (ev) => thrown.push(ev.message || String(ev.reason?.message || ev.reason));
+  window.addEventListener('error', onErr);
+  window.addEventListener('unhandledrejection', onErr);
+  let s = null, health = null;
+  try {
+    if (!live.driver) throw new Error(`no live driver (${live.errors.join('; ') || 'not loaded'})`);
+    health = await live.check();
+    live.setSource('slow', true);
+    live.setSource('fast', true);
+    start();
+    const t0 = performance.now();
+    await waitFor(() => performance.now() - t0 >= LIVE_SMOKE_MS);
+    // Give a slow first answer a little extra real time before calling it a failure.
+    await waitFor(() => (live.stats()?.remote?.received ?? 0) > 0, 4000);
+    render(true);
+    live.drawCamera();
+    s = live.stats();
+    if (!s) problems.push('driver.stats() returned nothing');
+    if (!((s?.remote?.received ?? 0) > 0)) problems.push(`remote received ${s?.remote?.received ?? 'n/a'} (errors ${s?.remote?.errors ?? 'n/a'}, last: ${s?.remote?.lastError ?? 'none'})`);
+    if (!((s?.local?.hits ?? 0) > 0)) problems.push(`local hits ${s?.local?.hits ?? 'n/a'}`);
+    if (!canvasHasPixels(live.cameraCanvas)) problems.push('camera canvas is blank');
+    const view = world.view();
+    if (!view.recent.some((m) => m.sensor === 'slow')) problems.push('no remote measurement reached the world');
+  } catch (err) {
+    problems.push(`threw: ${err.message}`);
+    console.error(err);
+  }
+  if (live.errors.length) problems.push(`driver threw: ${live.errors.slice(0, 3).join('; ')}`);
+  if (thrown.length) problems.push(`page threw: ${thrown.slice(0, 3).join('; ')}`);
+  const r = s?.remote ?? {}, l = s?.local ?? {};
+  const detail = ` model=${health?.model ?? '?'} device=${health?.device ?? '?'} sent=${r.sent} received=${r.received}` +
+    ` rttP50=${fmt(r.rttMs?.p50)} rttP95=${fmt(r.rttMs?.p95)} inferP50=${fmt(r.inferMs?.p50)} remoteErrP50=${fmt(r.errM?.p50, 3)}` +
+    ` dropped=${r.dropped} misses=${r.misses} errors=${r.errors} localFrames=${l.frames} localHits=${l.hits}` +
+    ` localErrP50=${fmt(l.errM?.p50, 3)} outliers=${l.outliers} t=${world.view().t}`;
+  report(problems.length ? `fail:${problems.join('; ')}` : 'pass', detail);
+}
+
+const fmt = (v, d = 0) => (v == null || !Number.isFinite(v) ? '-' : v.toFixed(d));
+
+function waitFor(cond, maxMs = Infinity) {
+  const t0 = performance.now();
+  return new Promise((resolve) => {
+    const poll = () => (cond() || performance.now() - t0 >= maxMs ? resolve() : setTimeout(poll, 50));
+    poll();
+  });
+}
+
+/** True if the canvas has at least two distinct opaque gray levels (a real frame, not a blank fill). */
+function canvasHasPixels(canvas) {
+  if (!canvas?.width) return false;
+  const d = canvas.getContext('2d').getImageData(0, 0, canvas.width, canvas.height).data;
+  let lo = 255, hi = 0, opaque = 0;
+  for (let i = 0; i < d.length; i += 4 * 7) {
+    if (d[i + 3] === 0) continue;
+    opaque++;
+    if (d[i] < lo) lo = d[i];
+    if (d[i] > hi) hi = d[i];
+  }
+  return opaque > 100 && hi - lo > 20;
 }
 
 function smoke(world, render) {
@@ -147,6 +259,38 @@ function smoke(world, render) {
     render(true);
     const canvas = document.getElementById('world');
     if (!canvas.width || !canvas.height) problems.push('world canvas has no size');
+
+    // Outlier gate, trust select, local hint and the Gated/Recoveries columns are wired to the config and the table.
+    const gate = document.getElementById('gate');
+    if (!gate || gate.options.length < 4) problems.push('outlier gate select missing');
+    else {
+      gate.value = '0'; gate.dispatchEvent(new Event('change'));
+      if (world.view().config.estimators.gateChi2 !== 0) problems.push('gate select ignored');
+      gate.value = '9.21'; gate.dispatchEvent(new Event('change'));
+      if (world.view().config.estimators.gateChi2 !== 9.21) problems.push('gate select did not restore 9.21');
+    }
+    const trust = document.getElementById('trust');
+    if (!trust || trust.options.length < 3) problems.push('trust select missing');
+    else {
+      trust.value = '0'; trust.dispatchEvent(new Event('change'));
+      if (world.view().config.estimators.authorityRecover !== 0) problems.push('trust select ignored');
+      trust.value = '3'; trust.dispatchEvent(new Event('change'));
+      if (world.view().config.estimators.authorityRecover !== 3) problems.push('trust select did not restore 3');
+    }
+    const own = document.querySelector('#live-hint [data-hint="own"]');
+    if (!own) problems.push('local hint choice missing');
+    else {
+      own.click();
+      if (world.view().config.live?.localHint !== 'own') problems.push('local hint choice ignored');
+      document.querySelector('#live-hint [data-hint="estimate"]').click();
+    }
+    const heads = [...document.querySelectorAll('#table thead th')].map((th) => th.textContent);
+    if (!heads.includes('Gated')) problems.push('Gated column missing');
+    if (!heads.includes('Recoveries')) problems.push('Recoveries column missing');
+    render(true);
+    for (const tr of document.querySelectorAll('#table tbody tr')) {
+      if (tr.children.length !== heads.length) { problems.push('table row/header cell count differ'); break; }
+    }
   } catch (err) {
     problems.push(`threw: ${err.message}`);
     console.error(err);
@@ -154,9 +298,10 @@ function smoke(world, render) {
   report(problems.length ? `fail:${problems.join('; ')}` : 'pass');
 }
 
-function report(result) {
+function report(result, detail = '') {
   document.body.dataset.smoke = result;
-  $('smoke').textContent = `smoke ${result}`;
+  $('smoke').textContent = `smoke ${result}${detail}`;
+  console.log(`smoke ${result}${detail}`); // readable from headless Chrome's --enable-logging=stderr
 }
 
 function setupTheme() {
@@ -185,10 +330,13 @@ function buildKey() {
   const items = [
     [s('<circle r="5" fill="currentColor"/>'), 'True target'],
     [s('<circle r="3" fill="none" stroke="currentColor" stroke-width="1.2"/><path d="M0,-6.5 A6.5,6.5 0 0 1 6.5,0" fill="none" stroke="currentColor" stroke-width="1.2"/>'), 'In flight (at capture spot, arc = latency done)'],
+    // Live frames have no known arrival time, so their dashed arc counts up to the server's give-up age.
+    [s('<rect x="-2.6" y="-2.6" width="5.2" height="5.2" fill="none" stroke="currentColor" stroke-width="1.2"/><path d="M0,-6.5 A6.5,6.5 0 0 1 6.5,0" fill="none" stroke="currentColor" stroke-width="1.2" stroke-dasharray="2 2.5"/>'),
+      `Live frame sent to the GPU (dashed arc fills over ${PROTOCOL.staleMs / 1000} s since capture; the server skips frames older than that)`, 'live'],
     [s('<circle r="2.6" fill="currentColor" opacity=".6"/>'), 'Local model'],
     [s('<rect x="-2.6" y="-2.6" width="5.2" height="5.2" fill="currentColor" opacity=".6"/>'), 'Remote model'],
     [s('<path d="M-7,0H7M0,-6V6" stroke="currentColor" stroke-width="1.6"/>'), 'Estimate'],
     [s('<path d="M7,0 L-5,4.5 L-2.5,0 L-5,-4.5Z" fill="currentColor"/>'), 'Robot'],
   ];
-  document.getElementById('key').innerHTML = items.map(([svg, t]) => `<span>${svg}${t}</span>`).join('');
+  document.getElementById('key').innerHTML = items.map(([svg, t, only]) => `<span${only ? ` data-${only} hidden` : ''}>${svg}${t}</span>`).join('');
 }

@@ -13,7 +13,7 @@ export function createNaive() {
       if (!last) return null;
       return { x: last.x, y: last.y, vx: 0, vy: 0, sigma: last.sigma };
     },
-    stats: () => ({ rewinds: 0, replayed: 0, dropped: 0 }),
+    stats: () => ({ rewinds: 0, replayed: 0, dropped: 0, gated: 0, recoveries: 0 }), // no filter, nothing to gate or recover
     reset() {
       last = null;
     },

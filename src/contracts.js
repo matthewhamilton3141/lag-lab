@@ -24,8 +24,8 @@ export const DEFAULTS = {
   // tCapture + latency. Because latency is sampled per message, a later capture can
   // arrive before an earlier one (out of order) when jitter is large relative to the period.
   sensors: {
-    fast: { label: 'Local model',  enabled: true, rateHz: 30, latencyMs: 40,  jitterMs: 15, noiseM: 0.30, dropRate: 0.02 },
-    slow: { label: 'Remote model', enabled: true, rateHz: 10, latencyMs: 220, jitterMs: 90, noiseM: 0.05, dropRate: 0.05 },
+    fast: { label: 'Local model',  enabled: true, source: 'sim', rateHz: 30, latencyMs: 40,  jitterMs: 15, noiseM: 0.30, dropRate: 0.02 },
+    slow: { label: 'Remote model', enabled: true, source: 'sim', rateHz: 10, latencyMs: 220, jitterMs: 90, noiseM: 0.05, dropRate: 0.05 },
   },
 
   // Each estimator drives its own robot so chase quality can be compared too.
@@ -39,9 +39,31 @@ export const DEFAULTS = {
     interpDelayMs: 300,   // 'interp' renders the target this far in the past
     accelNoise: 4,        // Kalman process noise (m/s^2 spectral density) for both filters
     historyMs: 1500,      // 'rewind' keeps this much history; measurements captured earlier are dropped
+    // Outlier gating for the two Kalman filters (kf-arrival, rewind). A measurement whose
+    // squared Mahalanobis innovation d2 = v' S^-1 v exceeds gateChi2 is rejected (counted
+    // in stats.gated). 9.21 = chi-square 99% for 2 dof. 0 turns gating off.
+    // The `authority` sensor (null = none) wins by PERSISTENCE, not by any single reading:
+    // its readings are gated like any other, but after `authorityRecover` CONSECUTIVE gated
+    // authority readings the filter resets onto the latest one (position from it, velocity
+    // from the last two authority readings if they are < 500 ms apart, else 0; P large),
+    // counted in stats.recoveries. That rejects a one-off false detection from the GPU, yet
+    // still pulls back a filter that drifted onto a decoy. authorityRecover = 0 restores the
+    // old rule: the authority is never gated. Rewind decides this in capture order during
+    // replay, so its result stays independent of arrival order.
+    gateChi2: 9.21,
+    authority: 'slow',
+    authorityRecover: 3,
   },
 
   chartWindowMs: 10000,   // rolling window for rmse and series
+
+  // Split brain (src/live/protocol.js). Only used when a sensor's source is 'live'.
+  // sensors.<name>.source defaults to 'sim' (absent = 'sim').
+  live: {
+    url: 'http://localhost:8765', query: 'a black ball', minScore: 0.15, maxInFlight: 4,
+    remoteSigmaM: 0.05, localSigmaM: 0.30, localGateM: 3.0, localThreshold: 80,
+    localHint: 'estimate',  // local detector searches near: 'estimate' (active estimator, feeds back) | 'own' (its last hit)
+  },
 };
 
 /** The ladder of strategies, in teaching order. ids are stable keys used everywhere. */
@@ -78,7 +100,7 @@ export const ESTIMATOR_IDS = ESTIMATORS.map((e) => e.id);
  * @property {string} id
  * @property {(m:Measurement, nowMs:number) => void} onMeasurement   called in arrival order
  * @property {(nowMs:number) => (Estimate|null)} estimate           null until it has data
- * @property {() => {rewinds:number, replayed:number, dropped:number}} stats
+ * @property {() => {rewinds:number, replayed:number, dropped:number, gated:number, recoveries:number}} stats
  * @property {() => void} reset
  *
  * @typedef {Object} WorldView    returned by world.view(); plain data, safe to read every frame
@@ -93,7 +115,7 @@ export const ESTIMATOR_IDS = ESTIMATORS.map((e) => e.id);
  * @property {Object<string, number|null>} err                 |est - truth| now, meters
  * @property {Object<string, number|null>} rmse                over the last chartWindowMs
  * @property {Object<string, number>} chase                    |robot - truth| now, meters
- * @property {Object<string, {rewinds:number,replayed:number,dropped:number}>} stats
+ * @property {Object<string, {rewinds:number,replayed:number,dropped:number,gated:number,recoveries:number}>} stats
  * @property {{t:number[], err:Object<string, (number|null)[]>}} series   sampled every 50 ms over chartWindowMs
  */
 
