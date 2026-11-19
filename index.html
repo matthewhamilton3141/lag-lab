@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Lag Lab</title>
+  <meta name="description" content="Game netcode tricks applied to a robot tracking a target with late, noisy cameras.">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&display=swap">
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <header class="top">
+    <h1>Lag Lab</h1>
+    <span class="tag">A robot chasing a target it only sees late</span>
+    <span class="spacer"></span>
+    <a href="./reading.html">How this works</a>
+    <button class="btn" id="theme" type="button" aria-label="Toggle light or dark">Dark</button>
+  </header>
+
+  <main class="app">
+    <section class="stage">
+      <div class="bar">
+        <div class="transport">
+          <button class="btn" id="play" type="button">Pause</button>
+          <button class="btn" id="step" type="button">Step</button>
+          <span class="seg" id="speed">
+            <button class="btn" type="button" data-speed="0.25">0.25×</button>
+            <button class="btn on" type="button" data-speed="1">1×</button>
+            <button class="btn" type="button" data-speed="4">4×</button>
+          </span>
+        </div>
+        <div class="row">
+          <button class="btn" id="reset" type="button">Reset</button>
+          <label class="seed">Seed <input id="seed" type="number" min="0" step="1" value="1"></label>
+        </div>
+      </div>
+      <div class="world-wrap" id="world-wrap">
+        <canvas id="world" aria-label="Top-down view of the target, measurements in flight, estimates and robots"></canvas>
+        <div class="hud" id="hud"></div>
+      </div>
+      <div class="key" id="key"></div>
+
+      <div class="chart-wrap">
+        <h2>Estimate error, meters (0.3 s average)</h2>
+        <canvas id="chart" aria-label="Rolling error of every estimator"></canvas>
+      </div>
+
+      <div class="table-scroll">
+        <table id="table">
+          <thead>
+            <tr><th>Estimator</th><th>Error now</th><th>RMSE 10 s</th><th>Chase gap</th><th>Rewinds</th><th>Dropped</th></tr>
+          </thead>
+          <tbody></tbody>
+        </table>
+      </div>
+    </section>
+
+    <aside class="panel" id="panel">
+      <div class="group">
+        <h2>Robot drives with</h2>
+        <div class="picker" id="picker" role="radiogroup"></div>
+        <label class="check"><input type="checkbox" id="compare"> Compare all</label>
+      </div>
+
+      <div class="group" id="target-group">
+        <h2>Target</h2>
+        <div class="field">
+          <span class="lbl"><span>Motion</span></span>
+          <select id="motion">
+            <option value="wander">Wander</option>
+            <option value="loop">Figure eight</option>
+            <option value="zigzag">Zigzag</option>
+            <option value="pointer">Follow pointer</option>
+          </select>
+        </div>
+        <p class="note" id="pointer-note" hidden>Move or drag on the map to steer the target.</p>
+      </div>
+
+      <div class="group" id="sensors"></div>
+    </aside>
+  </main>
+
+  <pre id="smoke"></pre>
+  <script type="module" src="./src/ui/main.js"></script>
+</body>
+</html>

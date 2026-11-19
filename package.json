@@ -1,0 +1,13 @@
+{
+  "name": "lag-lab",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Game netcode ideas (interpolation, dead reckoning, rewind & replay) applied to a robot tracking a target with late, noisy cameras.",
+  "type": "module",
+  "scripts": {
+    "start": "node server.mjs",
+    "test": "node --test \"test/*.test.js\"",
+    "bench": "node scripts/bench.mjs"
+  },
+  "engines": { "node": ">=20" }
+}

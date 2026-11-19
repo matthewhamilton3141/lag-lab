@@ -1,0 +1,124 @@
+// Shared contract for Lag Lab. Every module codes against this file.
+// Owned by the integrator: agents read it, they do not change it.
+//
+// Units: time in integer milliseconds, distance in meters, velocity in m/s.
+// The world origin is the top-left corner, x to the right, y down (matches canvas).
+
+/** Fixed simulation step. The world only ever advances in whole ticks. */
+export const TICK_MS = 10;
+
+/** Default configuration. `createWorld(config)` deep-merges a patch over this. */
+export const DEFAULTS = {
+  seed: 1,
+  world: { width: 20, height: 12 },
+
+  // How the true target moves.
+  //  'wander'  smooth random maneuvers (Ornstein-Uhlenbeck acceleration), bounces off walls
+  //  'loop'    a figure-eight (Lissajous) at constant period
+  //  'zigzag'  straight legs with sharp 90-120 degree turns every ~1.5 s (punishes extrapolation)
+  //  'pointer' follows the mouse/finger position set with world.setPointer(), speed-limited
+  target: { motion: 'wander', speed: 2.5 },
+
+  // Two cameras/detectors watching the target. Each measurement is captured at tCapture,
+  // gets a per-message latency ~ max(0, latencyMs + N(0, jitterMs)), and arrives at
+  // tCapture + latency. Because latency is sampled per message, a later capture can
+  // arrive before an earlier one (out of order) when jitter is large relative to the period.
+  sensors: {
+    fast: { label: 'Local model',  enabled: true, rateHz: 30, latencyMs: 40,  jitterMs: 15, noiseM: 0.30, dropRate: 0.02 },
+    slow: { label: 'Remote model', enabled: true, rateHz: 10, latencyMs: 220, jitterMs: 90, noiseM: 0.05, dropRate: 0.05 },
+  },
+
+  // Each estimator drives its own robot so chase quality can be compared too.
+  // Robot: desiredVel = gain * (est - pos) + estVel, clamped to maxSpeed; accel clamped to maxAccel.
+  robot: { maxSpeed: 3.5, maxAccel: 8, gain: 3 },
+
+  // Which estimator the "main" robot (drawn solid in the UI) uses.
+  active: 'rewind',
+
+  estimators: {
+    interpDelayMs: 300,   // 'interp' renders the target this far in the past
+    accelNoise: 4,        // Kalman process noise (m/s^2 spectral density) for both filters
+    historyMs: 1500,      // 'rewind' keeps this much history; measurements captured earlier are dropped
+  },
+
+  chartWindowMs: 10000,   // rolling window for rmse and series
+};
+
+/** The ladder of strategies, in teaching order. ids are stable keys used everywhere. */
+export const ESTIMATORS = [
+  { id: 'naive',      label: 'Newest arrival',   game: 'none',                   summary: 'Use whatever measurement arrived last, as if it were taken now.' },
+  { id: 'interp',     label: 'Interpolate',      game: 'entity interpolation',   summary: 'Show the target a fixed delay in the past, blending between two measurements.' },
+  { id: 'extrap',     label: 'Dead reckoning',   game: 'dead reckoning',         summary: 'Take the newest capture and push it forward at its estimated velocity.' },
+  { id: 'kf-arrival', label: 'Filter on arrival', game: 'none (common bug)',     summary: 'A Kalman filter that applies each measurement when it arrives, ignoring when it was taken.' },
+  { id: 'rewind',     label: 'Rewind & replay',  game: 'reconciliation + lag compensation', summary: 'Rewind the filter to the capture time, apply the measurement there, replay everything after, predict to now.' },
+];
+
+export const ESTIMATOR_IDS = ESTIMATORS.map((e) => e.id);
+
+/**
+ * @typedef {{t:number, x:number, y:number, vx:number, vy:number}} TruthState
+ *
+ * @typedef {Object} Measurement
+ * @property {number} id         unique, increasing in capture order across all sensors
+ * @property {'fast'|'slow'} sensor
+ * @property {number} tCapture   ms, when the photo was taken
+ * @property {number} tArrive    ms, when the result reaches the robot
+ * @property {number} x          measured position (truth at tCapture + noise)
+ * @property {number} y
+ * @property {number} sigma      the sensor's noiseM (1-sigma, meters) — estimators may use it
+ *
+ * @typedef {Object} Estimate
+ * @property {number} x
+ * @property {number} y
+ * @property {number} vx         0 if the estimator has no velocity
+ * @property {number} vy
+ * @property {number} sigma      rough 1-sigma position uncertainty in meters (0 if unknown)
+ *
+ * @typedef {Object} Estimator   created by createEstimator(id, config) in src/sim/estimators/index.js
+ * @property {string} id
+ * @property {(m:Measurement, nowMs:number) => void} onMeasurement   called in arrival order
+ * @property {(nowMs:number) => (Estimate|null)} estimate           null until it has data
+ * @property {() => {rewinds:number, replayed:number, dropped:number}} stats
+ * @property {() => void} reset
+ *
+ * @typedef {Object} WorldView    returned by world.view(); plain data, safe to read every frame
+ * @property {number} t
+ * @property {typeof DEFAULTS} config
+ * @property {TruthState} truth
+ * @property {{t:number,x:number,y:number}[]} trail           last 3000 ms of truth, oldest first
+ * @property {Measurement[]} inFlight                          captured, not yet arrived
+ * @property {Measurement[]} recent                            arrived in the last 1000 ms
+ * @property {Object<string, Estimate|null>} est               keyed by estimator id
+ * @property {Object<string, {x:number,y:number,vx:number,vy:number}>} robots
+ * @property {Object<string, number|null>} err                 |est - truth| now, meters
+ * @property {Object<string, number|null>} rmse                over the last chartWindowMs
+ * @property {Object<string, number>} chase                    |robot - truth| now, meters
+ * @property {Object<string, {rewinds:number,replayed:number,dropped:number}>} stats
+ * @property {{t:number[], err:Object<string, (number|null)[]>}} series   sampled every 50 ms over chartWindowMs
+ */
+
+/**
+ * Headless benchmark API, implemented in src/sim/bench.js (pure, runs in node and the browser):
+ *
+ *   runBench({ config?, durationMs = 60000, seeds = [1,2,3,4,5], warmupMs = 2000 })
+ *     -> [{ id, label, rmse, p95, chaseRmse, rewinds, dropped }]   one row per estimator, ESTIMATORS order
+ *     rmse/p95 are estimation error |est - truth| in meters, pooled over seeds, skipping the first warmupMs.
+ *
+ *   runSweep({ path (or param): 'sensors.slow.latencyMs', values: [0, 100, ...], config?, durationMs = 30000, seeds = [1,2,3], metric = 'rmse' })
+ *     -> { path, param, values, metric, rmse, rows }   rows (= rmse alias) is metric per estimator per value
+ */
+
+/** Deep-merge plain objects. Arrays and primitives in `patch` replace. Returns a new object. */
+export function mergeConfig(base, patch) {
+  if (patch === undefined) return structuredClone(base);
+  if (!isPlainObject(base) || !isPlainObject(patch)) return structuredClone(patch);
+  const out = structuredClone(base);
+  for (const [k, v] of Object.entries(patch)) {
+    out[k] = isPlainObject(v) && isPlainObject(out[k]) ? mergeConfig(out[k], v) : structuredClone(v);
+  }
+  return out;
+}
+
+function isPlainObject(v) {
+  return v !== null && typeof v === 'object' && !Array.isArray(v);
+}

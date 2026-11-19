@@ -1,0 +1,190 @@
+// The world: one true target, two late/noisy sensors, five estimators each driving
+// its own robot. Everything advances in fixed TICK_MS steps and is deterministic
+// for a given (seed, config).
+//
+// One tick:
+//   1. t += TICK_MS, the target moves (truth at t)
+//   2. each enabled sensor may capture truth at t -> goes "in flight"
+//   3. every in-flight measurement with tArrive <= t is delivered to EVERY estimator,
+//      sorted by (tArrive, id) — all estimators see the identical stream
+//   4. each robot steps toward its own estimator's estimate at t
+//   5. errors are recorded
+
+import { TICK_MS, DEFAULTS, ESTIMATOR_IDS, mergeConfig } from '../contracts.js';
+import { streamFor } from './rng.js';
+import { createTarget } from './target.js';
+import { createSensor } from './sensors.js';
+import { createEstimator } from './estimators/index.js';
+import { createRobot } from './robot.js';
+
+const TRAIL_MS = 3000;
+const RECENT_MS = 1000;
+const SERIES_EVERY_MS = 50;
+const SENSOR_NAMES = ['fast', 'slow'];
+
+export function createWorld(patch) {
+  let config = mergeConfig(DEFAULTS, patch ?? {});
+  const getConfig = () => config;
+  let pointer = null;
+
+  let t, target, sensors, estimators, robots, inFlight, recent, trail;
+  let ids, winQ, winHead, winSum, winCount, series, lastErr, lastChase, lastEst;
+
+  function build() {
+    t = 0;
+    const seed = config.seed;
+    target = createTarget(getConfig, streamFor(seed, 'target'));
+    ids = { value: 0 };
+    sensors = SENSOR_NAMES.map((n) => createSensor(n, getConfig, streamFor(seed, `sensor:${n}`), ids));
+    estimators = {};
+    robots = {};
+    for (const id of ESTIMATOR_IDS) {
+      estimators[id] = createEstimator(id, getConfig);
+      robots[id] = createRobot(getConfig);
+    }
+    inFlight = [];
+    recent = [];
+    trail = [];
+    winQ = [];            // per tick: { t, e2: {id: number|null} }
+    winHead = 0;
+    winSum = {};
+    winCount = {};
+    lastErr = {};
+    lastChase = {};
+    lastEst = {};
+    for (const id of ESTIMATOR_IDS) {
+      winSum[id] = 0;
+      winCount[id] = 0;
+      lastErr[id] = null;
+      lastEst[id] = null;
+      lastChase[id] = dist(robots[id].state(), target.state());
+    }
+    series = { t: [], err: Object.fromEntries(ESTIMATOR_IDS.map((id) => [id, []])) };
+  }
+
+  function step() {
+    t += TICK_MS;
+    target.step(TICK_MS, pointer);
+    const truth = target.state();
+    trail.push({ t, x: truth.x, y: truth.y });
+    while (trail.length && trail[0].t < t - TRAIL_MS) trail.shift();
+
+    for (const s of sensors) {
+      const m = s.capture(t, truth);
+      if (m) inFlight.push(m);
+    }
+
+    // Deliver arrivals in (tArrive, id) order.
+    const arrived = [];
+    const still = [];
+    for (const m of inFlight) (m.tArrive <= t ? arrived : still).push(m);
+    inFlight = still;
+    arrived.sort((a, b) => a.tArrive - b.tArrive || a.id - b.id);
+    for (const m of arrived) {
+      for (const id of ESTIMATOR_IDS) estimators[id].onMeasurement(m, t);
+      recent.push(m);
+    }
+    while (recent.length && recent[0].tArrive < t - RECENT_MS) recent.shift();
+
+    const e2 = {};
+    for (const id of ESTIMATOR_IDS) {
+      const est = estimators[id].estimate(t);
+      lastEst[id] = est;
+      robots[id].step(TICK_MS, est);
+      const e = est ? dist(est, truth) : null;
+      lastErr[id] = e;
+      lastChase[id] = dist(robots[id].state(), truth);
+      e2[id] = e === null ? null : e * e;
+      if (e !== null) { winSum[id] += e * e; winCount[id]++; }
+    }
+    winQ.push({ t, e2 });
+    const from = t - config.chartWindowMs;
+    while (winHead < winQ.length && winQ[winHead].t <= from) {
+      const old = winQ[winHead++].e2;
+      for (const id of ESTIMATOR_IDS) if (old[id] !== null) { winSum[id] -= old[id]; winCount[id]--; }
+    }
+    if (winHead > 4096) { winQ = winQ.slice(winHead); winHead = 0; }
+
+    if (t % SERIES_EVERY_MS === 0) {
+      series.t.push(t);
+      for (const id of ESTIMATOR_IDS) series.err[id].push(lastErr[id]);
+      while (series.t.length && series.t[0] <= from) {
+        series.t.shift();
+        for (const id of ESTIMATOR_IDS) series.err[id].shift();
+      }
+    }
+  }
+
+  function rmseOf(id) {
+    return winCount[id] > 0 ? Math.sqrt(Math.max(0, winSum[id]) / winCount[id]) : null;
+  }
+
+  build();
+
+  return {
+    step,
+    /** Advance by ms (rounded down to whole ticks). */
+    advance(ms) {
+      const n = Math.floor(ms / TICK_MS);
+      for (let i = 0; i < n; i++) step();
+    },
+    /** A plain-data WorldView (see contracts.js). Safe to call every frame. */
+    view() {
+      const est = {}, robotsOut = {}, err = {}, rmse = {}, chase = {}, stats = {};
+      for (const id of ESTIMATOR_IDS) {
+        est[id] = lastEst[id] ? { ...lastEst[id] } : null;
+        robotsOut[id] = robots[id].state();
+        err[id] = lastErr[id];
+        rmse[id] = rmseOf(id);
+        chase[id] = lastChase[id];
+        stats[id] = estimators[id].stats();
+      }
+      return {
+        t,
+        config: structuredClone(config),
+        truth: target.state(),
+        trail: trail.map((p) => ({ ...p })),
+        inFlight: inFlight.map((m) => ({ ...m })),
+        recent: recent.map((m) => ({ ...m })),
+        est,
+        robots: robotsOut,
+        err,
+        rmse,
+        chase,
+        stats,
+        series: {
+          t: series.t.slice(),
+          err: Object.fromEntries(ESTIMATOR_IDS.map((id) => [id, series.err[id].slice()])),
+        },
+      };
+    },
+    /**
+     * Change config live. Sensor, robot, estimator, target.speed and chartWindowMs
+     * changes apply immediately; a seed or target.motion change restarts the run.
+     */
+    setConfig(p) {
+      const next = mergeConfig(config, p ?? {});
+      const restart = next.seed !== config.seed || next.target.motion !== config.target.motion
+        || next.world.width !== config.world.width || next.world.height !== config.world.height;
+      config = next;
+      if (restart) build();
+    },
+    /** Pointer position in meters for 'pointer' motion, or null. */
+    setPointer(p) {
+      pointer = p ? { x: p.x, y: p.y } : null;
+    },
+    /** Restart from t = 0, optionally with a new seed. */
+    reset(seed) {
+      if (seed !== undefined) config = mergeConfig(config, { seed });
+      build();
+    },
+    /** Cheap per-tick numbers for benchmarks (not part of the UI contract). */
+    sample() {
+      return { t, err: { ...lastErr }, chase: { ...lastChase } };
+    },
+  };
+}
+
+function dist(a, b) {
+  return Math.hypot(a.x - b.x, a.y - b.y);
+}
