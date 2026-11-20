@@ -260,7 +260,7 @@ function smoke(world, render) {
     const canvas = document.getElementById('world');
     if (!canvas.width || !canvas.height) problems.push('world canvas has no size');
 
-    // Outlier gate, trust select, local hint and the Gated/Recoveries columns are wired to the config and the table.
+    // Outlier gate, trust select, local hint and the Gated/Recoveries/Implausible/Associated columns are wired to the config and the table.
     const gate = document.getElementById('gate');
     if (!gate || gate.options.length < 4) problems.push('outlier gate select missing');
     else {
@@ -287,6 +287,8 @@ function smoke(world, render) {
     const heads = [...document.querySelectorAll('#table thead th')].map((th) => th.textContent);
     if (!heads.includes('Gated')) problems.push('Gated column missing');
     if (!heads.includes('Recoveries')) problems.push('Recoveries column missing');
+    if (!heads.includes('Implausible')) problems.push('Implausible column missing');
+    if (!heads.includes('Associated')) problems.push('Associated column missing');
     render(true);
     for (const tr of document.querySelectorAll('#table tbody tr')) {
       if (tr.children.length !== heads.length) { problems.push('table row/header cell count differ'); break; }

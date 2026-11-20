@@ -40,7 +40,7 @@ test('estimators return null before any data and after reset', () => {
     assert.ok(est && Number.isFinite(est.x) && Number.isFinite(est.vx) && Number.isFinite(est.sigma), id);
     e.reset();
     assert.equal(e.estimate(20), null, id);
-    assert.deepEqual(Object.keys(e.stats()).sort(), ['dropped', 'gated', 'recoveries', 'replayed', 'rewinds']);
+    assert.deepEqual(Object.keys(e.stats()).sort(), ['associated', 'dropped', 'gated', 'implausible', 'recoveries', 'replayed', 'rewinds']);
     assert.equal(e.stats().gated, 0, `${id} gated after reset`);
     assert.equal(e.stats().recoveries, 0, `${id} recoveries after reset`);
   }
@@ -101,7 +101,10 @@ test('rewind gives the identical answer whatever order measurements arrive in', 
 });
 
 test('with outliers and gating, rewind is still order-independent (gate re-decided on replay)', () => {
-  const cfg = mergeConfig(DEFAULTS, { estimators: { historyMs: 100000 } });
+  // The gate alone: the cross-check (estimators.localCheck) would also mute the honest
+  // local readings after each decoy, by design, and this counts gated readings.
+  // Its own order independence is tested in test/localcheck.test.js.
+  const cfg = mergeConfig(DEFAULTS, { estimators: { historyMs: 100000, localCheck: null } });
   const ms = stream(120, { outlierEvery: 7 });
   const decoys = ms.filter((m) => Math.hypot(m.x - truthAt(m.tCapture).x, m.y - truthAt(m.tCapture).y) > 2).length;
   assert.ok(decoys >= 8, `${decoys} decoys in the stream`);
@@ -196,7 +199,10 @@ test('authority rule: one far authority reading is rejected, with no recovery', 
 
 test('authority rule: 3 consistent authority readings in a row snap a drifted filter onto them', () => {
   for (const id of ['rewind', 'kf-arrival']) {
-    const e = createEstimator(id);
+    // Speed limit off: here the GPU itself said (1, 1) 100 ms before saying 6.0, a 50 m/s
+    // jump the speed limit would (rightly) call a teleport. This test is about the
+    // persistence rule alone; test/speedlimit.test.js has the reachable version.
+    const e = createEstimator(id, { estimators: { maxSpeedMps: 0 } });
     let { id: n, t } = settle(e);
     // The filter believes (1, 1) (as if a local detector had dragged it onto a decoy
     // there). The GPU now sees the ball at x = 6, moving at 1 m/s. The local detector

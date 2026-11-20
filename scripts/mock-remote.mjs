@@ -8,13 +8,22 @@
 // half on the way out, not serialized), --infer is serialized "GPU" time per frame.
 //
 //   node scripts/mock-remote.mjs [--port 8766] [--delay 150] [--jitter 40] [--infer 20] [--seed 1]
+//                                [--decoys [rate]] [--verbose]
+//
+//   --decoys [rate]  imitate the real GPU's worst habit: on each frame with no streak
+//                    going, start one with probability `rate` (default 0.05). A streak
+//                    lasts 1-6 frames, and during it the top detection is one of the
+//                    scene's pale balls (the same one for the whole streak), scored
+//                    above the real ball, which comes second. That is exactly what live
+//                    Grounding DINO runs showed, and it lets data association (the
+//                    filters picking the real ball out of the alts) be tried without the GPU.
 
 import http from 'node:http';
 import { inflateSync } from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 import { PROTOCOL, FRAME, SCENE } from '../src/live/protocol.js';
 import { findBlobs } from '../src/live/localDetector.js';
-import { makeRng } from '../src/sim/rng.js';
+import { makeRng, streamFor } from '../src/sim/rng.js';
 
 const MAX_BODY = 8 * 1024 * 1024;
 const ORIGIN_OK = /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/;
@@ -102,17 +111,101 @@ export function detectDarkestBall(img, { label = PROTOCOL.defaultQuery, threshol
 }
 
 /**
+ * Pale balls in a frame: same shape as the target, wrong shade (SCENE.distractors.paleBalls).
+ * Found the honest way, from the pixels, so the mock needs no seed or scene layout: a
+ * lighter threshold catches their bodies (gray ~150 against a ~200 floor), the size
+ * filter keeps ball-sized blobs, and the gray at the centre tells a pale ball (~150)
+ * from the dark ball and the dark squares (~35). Pixels in the given image, sorted
+ * left to right then top to bottom so the order doesn't depend on blob labelling.
+ */
+export function findPaleBalls(img) {
+  const ppm = FRAME.pxPerM * (img.width / FRAME.width);
+  const ballArea = Math.PI * (SCENE.target.radiusM * ppm) ** 2;
+  return findBlobs(img, 178)
+    .filter((b) => b.area >= 0.4 * ballArea && b.area <= 2.5 * ballArea && b.compact > 0.5)
+    .filter((b) => {
+      const px = Math.min(img.width - 1, Math.floor(b.cx)), py = Math.min(img.height - 1, Math.floor(b.cy));
+      return img.data[py * img.width + px] > 100;
+    })
+    .map((b) => ({ cx: b.cx, cy: b.cy, w: b.x1 - b.x0, h: b.y1 - b.y0 }))
+    .sort((a, b) => a.cx - b.cx || a.cy - b.cy);
+}
+
+/**
+ * Decoy streaks (--decoys). Stateful: call apply() once per frame the "GPU" runs, in
+ * the order it runs them. Pure apart from its own seeded rng, so it is testable on
+ * plain frames without HTTP.
+ *
+ * During a streak the answer becomes [pale ball (score decoyScore), the real ball
+ * (score ballScore), ...the other dets]. The pale ball is chosen on the streak's first
+ * frame that shows one, and its position is remembered; every later frame of the streak
+ * uses the pale blob nearest that position, so the decoy stays on ONE ball like the real
+ * GPU's streaks do. (Picking "the k-th pale blob" each frame would not: when the target
+ * rolls over another pale ball, that ball merges into it and drops out of the list, the
+ * indices shift, and the decoy would jump metres in the middle of a streak.) A frame with
+ * no real ball detected, or with the chosen pale ball not visible (no blob within a ball
+ * radius of it, e.g. the target is on top of it), is left alone (and still uses up one
+ * frame of the streak).
+ *
+ * @param {{rate?:number, maxLen?:number, seed?:number, decoyScore?:number, ballScore?:number}} [opts]
+ * @returns {{ apply(img, dets): {dets, decoy:boolean}, counts: {streaks:number, decoyFrames:number} }}
+ */
+export function createDecoyer({ rate = 0.05, maxLen = 6, seed = 1, decoyScore = 0.55, ballScore = 0.35 } = {}) {
+  const rng = streamFor(seed, 'mock:decoys'); // its own stream: decoys never change the network delays
+  const counts = { streaks: 0, decoyFrames: 0 };
+  let left = 0, pick = null, anchor = null; // anchor: the chosen pale ball, in meters
+  function apply(img, dets) {
+    if (left === 0 && rate > 0 && rng.next() < rate) {
+      left = 1 + Math.floor(rng.next() * Math.max(1, maxLen));
+      pick = rng.next(); // which pale ball, as a fraction of the list on the first frame that has one
+      anchor = null;
+      counts.streaks++;
+    }
+    if (left === 0) return { dets, decoy: false };
+    left--;
+    const ppm = FRAME.pxPerM * (img.width / FRAME.width);
+    const pales = findPaleBalls(img);
+    if (!pales.length || !dets.length) return { dets, decoy: false };
+    let pale;
+    if (!anchor) {
+      pale = pales[Math.min(pales.length - 1, Math.floor(pick * pales.length))];
+      anchor = { x: pale.cx / ppm, y: pale.cy / ppm };
+    } else {
+      // The same ball as before: the nearest pale blob, if it is within a ball radius.
+      const dist = (b) => Math.hypot(b.cx / ppm - anchor.x, b.cy / ppm - anchor.y);
+      pale = pales.reduce((a, b) => (dist(b) < dist(a) ? b : a));
+      if (dist(pale) > SCENE.distractors.paleBalls.radiusM) return { dets, decoy: false };
+    }
+    // dets[0] is the mock's best guess at the real ball; it drops to second place.
+    const [ball, ...rest] = dets;
+    counts.decoyFrames++;
+    return {
+      decoy: true,
+      dets: [
+        { ...pale, score: decoyScore, label: ball.label },
+        { ...ball, score: Math.min(ball.score, ballScore) },
+        ...rest,
+      ],
+    };
+  }
+  return { apply, counts };
+}
+
+/**
  * Start the mock server.
  * @param {{port?:number, host?:string, delayMs?:number, jitterMs?:number, inferMs?:number,
- *          staleMs?:number, seed?:number, log?:(s:string)=>void}} [opts]
+ *          staleMs?:number, seed?:number, decoyRate?:number, decoyMaxLen?:number, log?:(s:string)=>void}} [opts]
+ *   decoyRate > 0 turns on decoy streaks (createDecoyer); counts.streaks / counts.decoyFrames count them.
  * @returns {Promise<{server:http.Server, port:number, url:string, close:() => Promise<void>, counts:object}>}
  */
 export function startMockRemote({
   port = 8766, host = '127.0.0.1', delayMs = 0, jitterMs = 0, inferMs = 15,
-  staleMs = PROTOCOL.staleMs, seed = 1, log = () => {},
+  staleMs = PROTOCOL.staleMs, seed = 1, decoyRate = 0, decoyMaxLen = 6, log = () => {},
 } = {}) {
   const rng = makeRng(seed);
-  const counts = { health: 0, detect: 0, skipped: 0, errors: 0 };
+  const counts = { health: 0, detect: 0, skipped: 0, errors: 0, streaks: 0, decoyFrames: 0 };
+  const decoyer = decoyRate > 0 ? createDecoyer({ rate: decoyRate, maxLen: decoyMaxLen, seed }) : null;
+  const model = decoyer ? 'mock-darkest-blob+decoys' : 'mock-darkest-blob';
   let gpu = Promise.resolve();         // one frame at a time
   const sockets = new Set();
 
@@ -142,7 +235,7 @@ export function startMockRemote({
       }
       if (req.method === 'GET' && url.pathname === '/health') {
         counts.health++;
-        return send(200, { ok: true, model: 'mock-darkest-blob', device: 'cpu', dtype: 'uint8', query: PROTOCOL.defaultQuery });
+        return send(200, { ok: true, model, device: 'cpu', dtype: 'uint8', query: PROTOCOL.defaultQuery });
       }
       if (req.method === 'POST' && url.pathname === '/detect') {
         counts.detect++;
@@ -158,10 +251,15 @@ export function startMockRemote({
           const tStart = performance.now();
           if (tStart - tRecv > staleMs) return { id, t, skipped: 'stale', dets: [], queueMs: tStart - tEnq };
           const img = decodeGrayPng(body);
-          const dets = detectDarkestBall(img, { label: q });
+          let dets = detectDarkestBall(img, { label: q });
+          if (decoyer) {
+            dets = decoyer.apply(img, dets).dets;
+            counts.streaks = decoyer.counts.streaks;
+            counts.decoyFrames = decoyer.counts.decoyFrames;
+          }
           const spent = performance.now() - tStart;
           await sleep(inferMs - spent);
-          return { id, t, model: 'mock-darkest-blob', inferMs: round1(performance.now() - tStart), queueMs: round1(tStart - tEnq), dets };
+          return { id, t, model, inferMs: round1(performance.now() - tStart), queueMs: round1(tStart - tEnq), dets };
         });
         gpu = job.catch(() => {});
         let out;
@@ -223,12 +321,16 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
     return i >= 0 && process.argv[i + 1] !== undefined ? Number(process.argv[i + 1]) : def;
   };
   const verbose = process.argv.includes('--verbose');
+  // --decoys alone = rate 0.05; --decoys 0.1 = that rate.
+  const di = process.argv.indexOf('--decoys');
+  const dv = di >= 0 ? Number(process.argv[di + 1]) : NaN;
+  const decoyRate = di < 0 ? 0 : Number.isFinite(dv) ? dv : 0.05;
   const opts = {
     port: arg('port', 8766), delayMs: arg('delay', 0), jitterMs: arg('jitter', 0),
-    inferMs: arg('infer', 15), seed: arg('seed', 1), log: verbose ? (s) => console.log(s) : () => {},
+    inferMs: arg('infer', 15), seed: arg('seed', 1), decoyRate, log: verbose ? (s) => console.log(s) : () => {},
   };
   const m = await startMockRemote(opts);
-  console.log(`mock remote on ${m.url}  (pid ${process.pid}, delay ${opts.delayMs} ± ${opts.jitterMs} ms, infer ${opts.inferMs} ms)`);
+  console.log(`mock remote on ${m.url}  (pid ${process.pid}, delay ${opts.delayMs} ± ${opts.jitterMs} ms, infer ${opts.inferMs} ms${decoyRate > 0 ? `, decoy streaks: ${decoyRate} per frame, 1-6 frames` : ''})`);
   const quit = () => m.close().then(() => process.exit(0));
   process.on('SIGINT', quit);
   process.on('SIGTERM', quit);

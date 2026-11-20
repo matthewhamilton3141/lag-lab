@@ -15,6 +15,8 @@
 import { DEFAULTS, ESTIMATORS, TICK_MS, mergeConfig } from '../contracts.js';
 import { createEstimator } from './estimators/index.js';
 import { createRobot } from './robot.js';
+import { cleanAlts } from './world.js';
+import { RECORDING_VERSION } from './recording.js';
 
 const BAD_M = 1; // msOver1m counts the time an estimate was more than this far off
 
@@ -36,7 +38,7 @@ export function replaySeries(rec, configPatch) {
   const ids = ESTIMATORS.map((e) => e.id);
   const est = Object.fromEntries(ids.map((id) => [id, createEstimator(id, getConfig)]));
   const robots = Object.fromEntries(ids.map((id) => [id, createRobot(getConfig)]));
-  const ms = rec.measurements.map((m, i) => ({ ...m, id: m.id ?? i + 1 }));
+  const ms = recordingMeasurements(rec);
   const out = { t: [], err: {}, chase: {}, stats: {}, config };
   for (const id of ids) { out.err[id] = []; out.chase[id] = []; }
 
@@ -61,12 +63,37 @@ export function replaySeries(rec, configPatch) {
 }
 
 /**
+ * The measurements a replay feeds the estimators, in delivery order: copies (the
+ * recording itself is never changed), id filled in from the position if a hand-made
+ * file left it out, and `alts` cleaned like world.inject cleans them (bad entries
+ * dropped; none left = no `alts` key). A version-1 recording has no alts, so its
+ * measurements come out exactly as before version 2 existed.
+ */
+export function recordingMeasurements(rec) {
+  checkRecording(rec);
+  return rec.measurements.map((m, i) => {
+    const { alts, ...rest } = m;
+    const out = { ...rest, id: m.id ?? i + 1 };
+    const clean = cleanAlts(alts);
+    if (clean.length) out.alts = clean;
+    return out;
+  });
+}
+
+/** How many of a recording's measurements carry at least one usable alt. */
+export function countWithAlts(rec) {
+  return recordingMeasurements(rec).filter((m) => m.alts).length;
+}
+
+/**
  * Score a recording like runBench (src/sim/bench.js) scores a simulated run.
  * @param {object} rec            a recording
  * @param {object} [configPatch]  applied over the recording's own config
  * @param {{warmupMs?: number}} [opts]  ticks at or before warmupMs are not scored (default 2000)
- * @returns {{id, label, rmse, p95, max, msOver1m, chaseRmse, gated, recoveries, rewinds, dropped, n}[]}
+ * @returns {{id, label, rmse, p95, max, msOver1m, chaseRmse, gated, recoveries, implausible, associated, rewinds, dropped, n}[]}
  *   rmse/p95/max: |estimate - truth| in meters; msOver1m: time with that error above 1 m.
+ *   implausible: GPU readings too far away to be reachable (estimators.maxSpeedMps);
+ *   associated: frames where a filter used one of the alts instead of the top pick.
  */
 export function replayRecording(rec, configPatch, { warmupMs = 2000 } = {}) {
   const s = replaySeries(rec, configPatch);
@@ -92,6 +119,8 @@ export function replayRecording(rec, configPatch, { warmupMs = 2000 } = {}) {
       chaseRmse: n ? Math.sqrt(c2 / n) : NaN,
       gated: st.gated ?? 0,
       recoveries: st.recoveries ?? 0,
+      implausible: st.implausible ?? 0,
+      associated: st.associated ?? 0,
       rewinds: st.rewinds ?? 0,
       dropped: st.dropped ?? 0,
       n: sorted.length,
@@ -103,5 +132,6 @@ function checkRecording(rec) {
   if (!rec || !Array.isArray(rec.truth) || !Array.isArray(rec.measurements)) {
     throw new Error('not a recording: expected { meta, truth: [...], measurements: [...] }');
   }
-  if (rec.version != null && rec.version > 1) throw new Error(`recording version ${rec.version} is newer than this code`);
+  // Version 1 (no alts) and 2 (optional alts) both replay; see src/sim/recording.js.
+  if (rec.version != null && rec.version > RECORDING_VERSION) throw new Error(`recording version ${rec.version} is newer than this code`);
 }

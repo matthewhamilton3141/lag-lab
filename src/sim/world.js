@@ -91,7 +91,7 @@ export function createWorld(patch) {
     for (const m of arrived) {
       for (const id of ESTIMATOR_IDS) estimators[id].onMeasurement(m, t);
       recent.push(m);
-      for (const l of taps) l.onDeliver?.({ ...m }, t);
+      for (const l of taps) l.onDeliver?.(copyMeasurement(m), t);
     }
     while (recent.length && recent[0].tArrive < t - RECENT_MS) recent.shift();
 
@@ -155,8 +155,8 @@ export function createWorld(patch) {
         config: structuredClone(config),
         truth: target.state(),
         trail: trail.map((p) => ({ ...p })),
-        inFlight: inFlight.map((m) => ({ ...m })),
-        recent: recent.map((m) => ({ ...m })),
+        inFlight: inFlight.map(copyMeasurement),
+        recent: recent.map(copyMeasurement),
         est,
         robots: robotsOut,
         err,
@@ -198,15 +198,27 @@ export function createWorld(patch) {
      * (src/live/protocol.js). The world assigns its id now and delivers it to every
      * estimator on the NEXT step(), with tArrive = that step's t. Returns the id.
      * Throws on a capture time in the future or a malformed measurement.
+     *
+     * alts (optional): the detector's other candidates from the same frame, best first
+     * (Measurement.alts in contracts.js), e.g. a pale ball the GPU ranked above the real
+     * one. They are copied (so the caller can't change them later) and cleaned with
+     * cleanAlts(): `alts` that is not an array throws like a bad x would, but a single
+     * bad entry (a NaN coordinate, a missing score) is just dropped, because the primary
+     * reading is still good and one broken candidate shouldn't throw the frame away.
+     * No usable alts = the measurement has no `alts` key at all, exactly like a simulated one.
      */
-    inject({ sensor, tCapture, x, y, sigma } = {}) {
+    inject({ sensor, tCapture, x, y, sigma, alts } = {}) {
       if (!SENSOR_NAMES.includes(sensor)) throw new Error(`inject: unknown sensor "${sensor}"`);
       if (!Number.isFinite(tCapture)) throw new Error('inject: tCapture must be a number');
       if (tCapture > t) throw new Error(`inject: tCapture ${tCapture} is after world t ${t}`);
       if (!Number.isFinite(x) || !Number.isFinite(y)) throw new Error('inject: x and y must be numbers');
+      if (alts != null && !Array.isArray(alts)) throw new Error('inject: alts must be an array of {x, y, score}');
       const s = Number.isFinite(sigma) && sigma > 0 ? sigma : defaultSigma(config, sensor);
       const id = ++ids.value;
-      injected.push({ id, sensor, tCapture, tArrive: null, x, y, sigma: s });
+      const m = { id, sensor, tCapture, tArrive: null, x, y, sigma: s };
+      const clean = cleanAlts(alts);
+      if (clean.length) m.alts = clean;
+      injected.push(m);
       return id;
     },
     /**
@@ -229,6 +241,32 @@ export function createWorld(patch) {
       return { t, truth: target.state(), est: est ? { ...est } : null, config: structuredClone(config) };
     },
   };
+}
+
+/**
+ * Clean a list of alternative candidates (Measurement.alts): keep the entries whose x, y
+ * and score are all finite numbers, as fresh { x, y, score } objects, in the order given
+ * (the contract says best first; the live driver sends them sorted). Anything that is
+ * not an array gives []. Used by world.inject and by replay (src/sim/replay.js), so a
+ * hand-edited recording is held to the same rule as a live run.
+ */
+export function cleanAlts(alts) {
+  if (!Array.isArray(alts)) return [];
+  const out = [];
+  for (const a of alts) {
+    if (a && Number.isFinite(a.x) && Number.isFinite(a.y) && Number.isFinite(a.score)) {
+      out.push({ x: a.x, y: a.y, score: a.score });
+    }
+  }
+  return out;
+}
+
+/**
+ * A copy of a measurement that shares nothing with the original, alts included, so a
+ * view() reader or a tap listener can't reach into what the estimators hold.
+ */
+function copyMeasurement(m) {
+  return m.alts ? { ...m, alts: m.alts.map((a) => ({ ...a })) } : { ...m };
 }
 
 function defaultSigma(config, sensor) {

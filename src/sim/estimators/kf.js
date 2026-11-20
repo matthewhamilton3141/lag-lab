@@ -12,24 +12,53 @@
 //          wreck the filter. But if the authority keeps disagreeing, several times in a
 //          row, the filter is probably the one that is wrong: it resets onto the
 //          authority (applyGated, below).
+// Limit:   nothing real moves faster than estimators.maxSpeedMps. A GPU answer that would
+//          need the ball to teleport can't count toward a recovery, a recovery can't start
+//          at a made-up speed, and the filter never carries a velocity above the limit.
+// Fallback: a GPU frame can carry other, lower-scored detections (m.alts). With
+//          estimators.associate on, when the top pick fails the gate the filter may
+//          update with the alt closest to where it expected the ball ("data
+//          association"). Alts only update; they never count as the GPU agreeing.
+// Check:   the local detector is either on the ball (about 1 cm off) or locked onto a
+//          dark square (0.3-3 m off). Each GPU answer is compared with the local
+//          reading taken at the same moment; if they disagree by more than the local
+//          detector normally does, the local detector is muted until a later GPU
+//          answer agrees with it again (estimators.localCheck, crossCheck below).
 
 const V0 = 3; // m/s, initial velocity uncertainty (1 sigma)
 const RECOVER_VEL_MAX_GAP_MS = 500; // velocity from two authority readings only if closer than this
 
 /**
  * A filter is plain data, so it can be copied into a snapshot (rewind keeps one per
- * measurement). Besides the Kalman state it remembers two things for the authority rule:
+ * measurement). Besides the Kalman state it remembers three things for the authority rule:
  *   authMisses  how many authority readings in a row the gate has rejected
- *   lastAuth    the newest authority reading it has seen, { t, x, y } (or null)
+ *   lastAuth    the newest authority candidate it USED, { t, x, y } (or null): the one it
+ *               accepted, or the rejected primary that advanced the streak. Always a
+ *               primary, never an alt. Its recovery velocity comes from the last two.
+ *   anchor      the last authority primary it ACCEPTED or reset onto, { t, x, y, sigma }
+ *               (or null): the last place the filter and the GPU agreed the ball was. The
+ *               speed limit measures "could the ball have got there?" from here.
+ * And three for the cross-check of the local detector (estimators.localCheck):
+ *   locals      the last LOCAL_RING raw local readings { t, x, y, sigma }, gated or not
+ *   resid       the last `window` local-vs-GPU disagreements (meters) that PASSED the check
+ *   localOk     the verdict of the last check (true until a check fails)
+ *   localFailT  capture time of the GPU reading whose check last failed (or null)
+ * All times are capture times (when the photo was taken), in ms.
  */
 export function createKF() {
-  return { s: [0, 0, 0, 0], P: zeros(), t: 0, ready: false, authMisses: 0, lastAuth: null };
+  return {
+    s: [0, 0, 0, 0], P: zeros(), t: 0, ready: false, authMisses: 0, lastAuth: null, anchor: null,
+    locals: [], resid: [], localOk: true, localFailT: null,
+  };
 }
 
 export function cloneKF(k) {
   return {
     s: k.s.slice(), P: k.P.map((r) => r.slice()), t: k.t, ready: k.ready,
     authMisses: k.authMisses, lastAuth: k.lastAuth ? { ...k.lastAuth } : null,
+    anchor: k.anchor ? { ...k.anchor } : null,
+    // (the entries of locals are never changed after they are stored, so sharing them is safe)
+    locals: k.locals.slice(), resid: k.resid.slice(), localOk: k.localOk, localFailT: k.localFailT,
   };
 }
 
@@ -37,7 +66,7 @@ export function cloneKF(k) {
 export function initKF(k, x, y, sigma, tMs) {
   const r = Math.max(sigma, 1e-3) ** 2;
   k.s = [x, y, 0, 0];
-  // (initKF leaves authMisses and lastAuth alone: they are the gate's memory, not the state.)
+  // (initKF leaves authMisses, lastAuth and anchor alone: they are the gate's memory, not the state.)
   k.P = zeros();
   k.P[0][0] = r; k.P[1][1] = r; k.P[2][2] = V0 * V0; k.P[3][3] = V0 * V0;
   k.t = tMs;
@@ -134,67 +163,308 @@ function isAuthority(m, est) {
  *     initialise from the first measurement instead of asking the gate.
  */
 export function gateRejects(k, m, est) {
+  return rejectsAt(k, m.x, m.y, m.sigma, isAuthority(m, est), est);
+}
+
+/** gateRejects for one candidate position (x, y) of a reading. */
+function rejectsAt(k, x, y, sigma, auth, est) {
   const chi2 = est?.gateChi2;
   if (!(chi2 > 0) || !k.ready) return false;
-  if (isAuthority(m, est) && !(est.authorityRecover > 0)) return false;
-  return innovationD2(k, m.x, m.y, m.sigma) > chi2;
+  if (auth && !(est.authorityRecover > 0)) return false;
+  return innovationD2(k, x, y, sigma) > chi2;
+}
+
+/**
+ * The candidates of one reading (contract: estimators.associate). The primary is the
+ * detector's best guess; m.alts are its other detections in the same frame, best first.
+ * All of them share the primary's sigma: same camera, same detector, same noise.
+ * Association off, or no alts: the primary only, which is the plain rule.
+ */
+function candidatesOf(m, est) {
+  const primary = { x: m.x, y: m.y, sigma: m.sigma, alt: false };
+  if (!est?.associate || !m.alts?.length) return [primary];
+  return [primary, ...m.alts.map((a) => ({ x: a.x, y: a.y, sigma: m.sigma, alt: true }))];
+}
+
+/** estimators.maxSpeedMps, or 0 when the speed limit is off. */
+function speedLimit(est) {
+  return est?.maxSpeedMps > 0 ? est.maxSpeedMps : 0;
+}
+
+/**
+ * Speed-limit rule 1, reachability: could the ball have travelled from the anchor (the
+ * last authority position the filter accepted or reset onto) to candidate c, taken at
+ * tTaken, without going faster than vmax? The allowance is the distance at top speed,
+ * plus 3 sigma of the two positions' noise combined (two noisy readings of a ball
+ * standing still can still be a few centimeters apart). |dt|: filter on arrival can see
+ * the two photos in the wrong order; the distance limit is the same either way.
+ * No anchor yet, or the limit off: anything is reachable.
+ */
+function reachable(k, c, tTaken, vmax) {
+  const a = k.anchor;
+  if (!(vmax > 0) || !a) return true;
+  const allowed = (vmax * Math.abs(tTaken - a.t)) / 1000 + 3 * Math.hypot(a.sigma, c.sigma);
+  return Math.hypot(c.x - a.x, c.y - a.y) <= allowed;
+}
+
+/**
+ * Speed-limit rule 3: if the filter's velocity is faster than vmax, scale it down to vmax
+ * (same direction). P is left as it is: the clamp moves the estimate onto what is
+ * physically possible, it adds no information, so the filter keeps the uncertainty it
+ * had (slightly pessimistic, which is the safe side; the next measurements tighten it).
+ */
+function clampVelocity(k, vmax) {
+  if (!(vmax > 0)) return;
+  const v = Math.hypot(k.s[2], k.s[3]);
+  if (v > vmax) {
+    const f = vmax / v;
+    k.s[2] *= f;
+    k.s[3] *= f;
+  }
+}
+
+// --- Cross-check of the local detector against the GPU (estimators.localCheck) ----------
+// Textbook name: sensor fault detection and isolation with a redundant reference sensor
+// (a "residual test"). The gate alone can't catch a local detector that sits on a decoy:
+// at 30 Hz it drags the filter along, so its own readings soon look normal. The GPU is
+// a second opinion the local detector can't drag. So at every GPU answer, compare it
+// with the local reading captured at (nearly) the same moment: if they disagree by more
+// than the local detector usually does, stop using the local detector until a later GPU
+// answer agrees with it again. "Usually" is learned online: the median of the last
+// `window` disagreements that passed (before MIN_RESID exist, the median the two
+// configured sigmas predict), times `mult`, never tighter than FLOOR_SIGMAS GPU sigmas.
+// Only passing disagreements are learned, so a decoy is never learned as normal noise.
+// Everything lives in the filter state, so rewind re-decides it in capture order.
+const LOCAL_RING = 16;     // raw local readings kept (about 0.5 s at 30 Hz, > the GPU's lag)
+const MIN_RESID = 5;       // the learned spread is used once this many checks have passed
+const FLOOR_SIGMAS = 3;    // the tolerance is never tighter than this many GPU sigmas
+const RAYLEIGH_MEDIAN = Math.sqrt(2 * Math.LN2); // median distance of a 2D gaussian, in sigmas
+
+/** estimators.localCheck with its defaults filled in, or null when the check is off. */
+function checkConfig(est, vmax) {
+  const c = est?.localCheck;
+  // It needs the speed limit: step 4 (believe a GPU answer that caught the local
+  // detector out) is only safe for a GPU answer the ball could have reached.
+  if (!c || !(c.mult > 0) || !(vmax > 0)) return null;
+  return { mult: c.mult, window: c.window ?? 20, maxDtMs: c.maxDtMs ?? 50, freshMs: c.freshMs ?? 350, muteMs: c.muteMs ?? Infinity, rejoinSigmaM: c.rejoinSigmaM ?? 0.4 };
+}
+
+/** innovationD2 with the filter's position covariance shrunk so neither sigma exceeds capM. */
+function cappedD2(k, mx, my, sigma, capM) {
+  const c = cloneKF(k);
+  const cap2 = capM * capM;
+  for (const i of [0, 1]) if (c.P[i][i] > cap2) {
+    const f = Math.sqrt(cap2 / c.P[i][i]);
+    for (let j = 0; j < 4; j++) { c.P[i][j] *= f; c.P[j][i] *= f; } // keeps P consistent (scales row and column)
+  }
+  return innovationD2(c, mx, my, sigma);
+}
+
+/** The disagreement (meters) above which the next check fails. */
+export function localTolerance(k, authSigma, localSigma, mult) {
+  let spread;
+  if (k.resid.length >= MIN_RESID) {
+    const s = k.resid.slice().sort((a, b) => a - b);
+    const n = s.length;
+    spread = n % 2 ? s[(n - 1) / 2] : (s[n / 2 - 1] + s[n / 2]) / 2;
+  } else spread = RAYLEIGH_MEDIAN * Math.hypot(localSigma, authSigma);
+  return Math.max(FLOOR_SIGMAS * authSigma, mult * spread);
+}
+
+/**
+ * Compare GPU candidate c (taken at tTaken) with the stored local reading nearest in
+ * capture time, within maxDtMs. Sets k.localOk and learns a passing disagreement.
+ * Returns true when this check FAILED (the GPU just caught the local detector out).
+ * No local reading near that moment: nothing to judge, the verdict stays as it was.
+ */
+function crossCheck(k, c, tTaken, cfg) {
+  let best = null;
+  for (const l of k.locals) {
+    const dt = Math.abs(l.t - tTaken);
+    if (dt <= cfg.maxDtMs && (!best || dt < Math.abs(best.t - tTaken))) best = l;
+  }
+  if (!best) return false;
+  const r = Math.hypot(c.x - best.x, c.y - best.y);
+  k.localOk = r <= localTolerance(k, c.sigma, best.sigma, cfg.mult);
+  if (!k.localOk) k.localFailT = tTaken;
+  if (k.localOk) {
+    k.resid.push(r);
+    if (k.resid.length > cfg.window) k.resid.shift();
+  }
+  return !k.localOk;
 }
 
 /**
  * One measurement, start to finish, shared by both Kalman strategies:
- * start the filter, or predict to tMs, gate, and then update, skip, or recover.
- * `tMs` is the time the strategy believes m was taken (rewind: tCapture; filter on
- * arrival, true to its bug: the arrival time). Changes k in place.
+ * start the filter, or predict to tMs, gate the primary, and then update, fall back to
+ * an alt, skip, or recover. `tMs` is the time the strategy believes m was taken (rewind: tCapture;
+ * filter on arrival, true to its bug: the arrival time). `est` is config.estimators.
+ * Changes k in place.
+ *
+ * Fallback (estimators.associate): the primary is always gated first, and used if it
+ * passes. Only if it fails, the alt with the smallest d2 (closest to where the filter
+ * expected the ball, in standard deviations) is gated, and used to update if it passes.
+ * When the GPU's top pick is a pale ball 4 m away but the real ball is its second guess,
+ * the real ball still gets in. Everything below (the counter, reachability, recovery)
+ * looks at the primary only, as if there were no alts: see the comment in the code.
  *
  * The authority rule, step by step. Only authority readings move the counter:
- *   - an authority reading the gate accepts resets k.authMisses to 0;
- *   - one the gate rejects adds 1. A single false detection stops here: skipped.
+ *   - an authority reading whose PRIMARY the gate accepts resets k.authMisses to 0
+ *     (an accepted alt does not);
+ *   - one whose primary the gate rejects adds 1. A single false detection stops here.
+ *     With the speed limit on, it only adds 1 if the primary is REACHABLE (see
+ *     reachable()): the ball could have got there from the anchor. If not, the reading
+ *     is a teleport: counted as implausible, and the counter neither moves nor resets, so a
+ *     streak of decoy answers can't build up a recovery onto the decoy.
  *   - when the count reaches authorityRecover, the authority has disagreed that many
  *     times in a row, so the filter is the one that has drifted. It RECOVERS: restart
- *     at the newest authority reading, with the velocity from the last two authority
- *     readings (if they were captured less than 500 ms apart, else 0), and the same large
- *     uncertainty as a brand-new filter. The count goes back to 0.
+ *     at the primary, with the velocity from the last two authority primaries it used (if they were captured less than 500 ms apart and imply a
+ *     possible speed, else 0), and the same large uncertainty as a brand-new filter.
+ *     The count goes back to 0.
  * Readings from other sensors never change the count, so a local detector stuck on a
  * decoy, sending 3 readings for every GPU answer, can't keep resetting it.
  *
- * Returns { gated, recovered }. A recovering reading counts as gated too: it was
- * rejected by the gate, and then the filter gave in to it.
+ * Returns { gated, recovered, implausible, associated }. A recovering reading counts as
+ * gated too: it was rejected by the gate, and then the filter gave in to it. An
+ * implausible reading is gated as well (rejected, and not even a recovery candidate).
+ * associated: the filter updated with an alt because the primary was gated (the reading
+ * still counts as gated). A recovery on the same reading overrides that update, so a
+ * recovering reading is never associated.
+ *
+ * The cross-check (estimators.localCheck, see crossCheck above), when it is on:
+ *   - every local reading is remembered (k.locals), whatever happens to it next;
+ *   - a reachable GPU primary, on a started filter, is compared with the local reading
+ *     taken at the same moment, which sets k.localOk;
+ *   - while k.localOk is false, local readings are rejected before the gate (gated);
+ *   - a GPU primary whose check just FAILED, while the anchor is at most freshMs old, is
+ *     accepted without the gate (the filter disagreed with it only because the local
+ *     detector, now caught, dragged it): an update, the streak reset, a new anchor.
+ *     With an older anchor reachability says little, so the usual gate decides.
  */
 export function applyGated(k, m, tMs, est) {
   const auth = isAuthority(m, est);
-  const prevAuth = k.lastAuth;
-  // Remember authority readings by CAPTURE time, for the recovery velocity below.
+  const vmax = speedLimit(est);
+  // Remember authority readings by CAPTURE time, for the recovery velocity and the anchor.
   const tTaken = m.tCapture ?? tMs;
-  if (auth) k.lastAuth = { t: tTaken, x: m.x, y: m.y };
+  const cands = candidatesOf(m, est);
+  const out = (gated, recovered = false, implausible = false, associated = false) =>
+    ({ gated, recovered, implausible, associated });
+
+  const chk = checkConfig(est, vmax);
+  let caught = false; // this GPU reading caught the local detector out: believe it
+  if (chk && !auth) {
+    k.locals.push({ t: tTaken, x: m.x, y: m.y, sigma: m.sigma });
+    if (k.locals.length > LOCAL_RING) k.locals.shift();
+  } else if (chk && k.ready && reachable(k, cands[0], tTaken, vmax)) {
+    caught = crossCheck(k, cands[0], tTaken, chk) && !!k.anchor && Math.abs(tTaken - k.anchor.t) <= chk.freshMs;
+  }
+
   if (!k.ready) {
-    // The first measurement starts the filter, whichever sensor it came from:
-    // there is no prediction to compare it with.
-    initKF(k, m.x, m.y, m.sigma, tMs);
-    return { gated: false, recovered: false };
+    // The first measurement starts the filter, whichever sensor it came from: there is
+    // no prediction to compare it with, so there is nothing to choose a candidate by
+    // either. It starts from the primary (the detector's own best guess).
+    const c = cands[0];
+    initKF(k, c.x, c.y, c.sigma, tMs);
+    if (auth) useAuth(k, c, tTaken, true);
+    return out(false);
   }
   predictKF(k, tMs, est.accelNoise);
-  if (!gateRejects(k, m, est)) {
-    updateKF(k, m.x, m.y, m.sigma);
-    if (auth) k.authMisses = 0;
-    return { gated: false, recovered: false };
+  // Muted: the GPU caught the local detector out. But only for muteMs after that GPU photo:
+  // if the GPU then goes quiet (a 900 ms latency spike happens live), a mute that waits for
+  // the next GPU answer leaves the filter coasting blind, even when the local detector is
+  // back on the ball. After muteMs the local readings face the normal gate again, which by
+  // then is anchored on the GPU answer that caught the mismatch, so a decoy far away still
+  // fails it.
+  if (chk && !auth && !k.localOk) {
+    if (!(tTaken - k.localFailT > chk.muteMs)) return out(true);
+    // ...and while it is still under suspicion, it must be near where we expect the ball by
+    // an absolute yardstick: the gate is computed as if the filter's position sigma were at
+    // most rejoinSigmaM. (The normal gate widens while the GPU is quiet, which is exactly
+    // when a decoy 2 m away would slip in.)
+    if (cappedD2(k, m.x, m.y, m.sigma, chk.rejoinSigmaM) > est.gateChi2) return out(true);
   }
-  if (!auth) return { gated: true, recovered: false };
+
+  const primary = cands[0];
+  if (caught || !rejectsAt(k, primary.x, primary.y, primary.sigma, auth, est)) {
+    updateKF(k, primary.x, primary.y, primary.sigma);
+    clampVelocity(k, vmax);
+    if (auth) {
+      k.authMisses = 0;
+      useAuth(k, primary, tTaken, true);
+    }
+    return out(false);
+  }
+
+  // The top pick is too surprising. Is one of the runner-ups where we expect the ball?
+  // Take the nearest one (ties: the higher-scored one) if it passes the gate, and update
+  // with it. That rescues a frame where the GPU's top pick is a pale ball but the real
+  // ball is in its list.
+  //
+  // It only UPDATES the filter. It does not speak for the authority: the streak, the
+  // anchor and lastAuth below follow the primary alone, exactly as without alts. Why: a
+  // GPU frame carries plenty of low-scored junk all over the floor. If a filter has drifted
+  // (say the local detector dragged it onto a dark square), some junk alt will usually sit
+  // right next to it. If accepting that alt counted as "the authority agrees", the streak
+  // would reset every frame and the filter would never be pulled back. Nearest-neighbour
+  // association confirms whatever the filter already believes; only the primary's
+  // persistence can overrule it.
+  let used = null;
+  if (cands.length > 1) {
+    let bestD2 = Infinity;
+    for (let i = 1; i < cands.length; i++) {
+      const d2 = innovationD2(k, cands[i].x, cands[i].y, cands[i].sigma);
+      if (d2 < bestD2) { used = cands[i]; bestD2 = d2; }
+    }
+    // (used stays null if every alt's d2 is NaN or infinite: junk coordinates.)
+    if (!used || rejectsAt(k, used.x, used.y, used.sigma, auth, est)) used = null;
+    else {
+      updateKF(k, used.x, used.y, used.sigma);
+      clampVelocity(k, vmax);
+    }
+  }
+  const associated = used !== null;
+  if (!auth) return out(true, false, false, associated);
+
+  // A rejected authority reading (its primary). Could it be the real ball?
+  const rc = reachable(k, primary, tTaken, vmax) ? primary : null;
+  if (!rc) return out(true, false, true, associated); // a teleport: ignored, streak untouched
+
+  const prevAuth = k.lastAuth;
+  useAuth(k, rc, tTaken, false);
   k.authMisses++;
-  if (k.authMisses < est.authorityRecover) return { gated: true, recovered: false };
+  if (k.authMisses < est.authorityRecover) return out(true, false, false, associated);
 
   // Recover: believe the authority over our own drifted picture.
-  initKF(k, m.x, m.y, m.sigma, k.t); // k.t is tMs now (or later, if the filter never goes back)
+  initKF(k, rc.x, rc.y, rc.sigma, k.t); // k.t is tMs now (or later, if the filter never goes back)
   // Velocity = distance / time between the two photos. Capture times, even for filter
   // on arrival: two answers can land 10 ms apart after being taken 100 ms apart, and
   // dividing by 10 ms would invent a speed ten times too high. If the two arrived in
   // the wrong order (gap < 0) or are too far apart to say anything, use 0.
   const gap = prevAuth ? tTaken - prevAuth.t : Infinity;
   if (gap > 0 && gap < RECOVER_VEL_MAX_GAP_MS) {
-    k.s[2] = ((m.x - prevAuth.x) * 1000) / gap;
-    k.s[3] = ((m.y - prevAuth.y) * 1000) / gap;
+    const vx = ((rc.x - prevAuth.x) * 1000) / gap;
+    const vy = ((rc.y - prevAuth.y) * 1000) / gap;
+    // Speed-limit rule 2: two answers on DIFFERENT objects (a pale ball, then the real
+    // one 4 m away, 100 ms later) imply 40 m/s. That is not a speed, it is a mix-up: start
+    // still (0) and let the next readings find the real velocity.
+    if (!(vmax > 0) || Math.hypot(vx, vy) <= vmax) {
+      k.s[2] = vx;
+      k.s[3] = vy;
+    }
   }
+  clampVelocity(k, vmax); // (a no-op after rule 2; kept so every reset ends clamped)
+  useAuth(k, rc, tTaken, true); // the filter now agrees with it: the new anchor
   k.authMisses = 0;
-  return { gated: true, recovered: true };
+  return out(true, true, false, false); // the reset overrides any alt update above
+}
+
+/**
+ * The filter used authority candidate c (taken at tTaken): remember it for the recovery
+ * velocity, and, if the filter accepted it or reset onto it (agreed), as the anchor.
+ */
+function useAuth(k, c, tTaken, agreed) {
+  k.lastAuth = { t: tTaken, x: c.x, y: c.y };
+  if (agreed) k.anchor = { t: tTaken, x: c.x, y: c.y, sigma: c.sigma };
 }
 
 /** The filter's guess at tMs, without changing the filter. Returns a contract Estimate. */

@@ -48,7 +48,7 @@
     p95: ['95th percentile', '95% of the time the error was smaller than this. It shows the bad moments that an average hides.'],
     authority: ['Authority', 'The copy of the world whose version of events is final. In most online shooters that is the server. In Lag Lab’s split brain it is the remote model. One surprising answer from it is ignored like any other, but if the filters ignore 3 of its answers in a row, they reset onto it: it wins by persistence.'],
     falsepositive: ['False positive', 'A detector reporting something that isn’t there, or the wrong thing, with confidence. Here: the GPU answering “the ball is here” while pointing at a pale ball.'],
-    recovery: ['Recovery', 'A filter giving up its own belief and resetting onto the authority, after ignoring 3 of its readings in a row. Position from the newest reading, as sure as that reading is (5 cm for the GPU); velocity from the last two, with a large uncertainty (3 m/s).'],
+    recovery: ['Recovery', 'A filter giving up its own belief and resetting onto the authority, after ignoring 3 of its readings in a row. Position from the newest reading, as sure as that reading is (5 cm for the GPU); velocity from the last two, with a large uncertainty (3 m/s), or 0 if those two imply more than the 6 m/s speed limit. Only readings the ball could have reached count toward the 3.'],
     paired: ['Paired comparison', 'Comparing two options on exactly the same data, case by case, so luck affects both equally. Here: replaying the same recording under each rule.'],
     median: ['Median', 'The middle value once sorted: half the results are below it, half above. With an even count it is the average of the two middle values (so with 2 recordings, it is just their average). Unlike the average of everything, one huge outlier can’t drag it far.'],
     killcam: ['Killcam', 'A game’s replay of the moments before you were eliminated. It is re-simulated from recorded inputs and server updates, not filmed, which only works because the game is deterministic.'],
@@ -73,6 +73,9 @@
     lockon: ['Lock-on', 'A detector that has latched onto the wrong thing (here, a dark square) and keeps reporting it, frame after frame.'],
     sshtunnel: ['SSH tunnel', 'An encrypted connection that makes a port on a far-away machine appear as a port on your own. ssh -N -L 8765:localhost:8765 user@box makes the box’s port 8765 reachable at localhost:8765.'],
     openvocab: ['Open-vocabulary detector', 'An object detector that takes a text description (“a black ball”) instead of a fixed list of trained classes, and boxes whatever in the image matches it.'],
+    implausible: ['Implausible reading', 'A GPU answer the ball couldn’t have reached: further from the last accepted GPU answer than 6 m/s × the time in between, plus slack for noise. It is ignored and doesn’t count toward the 3 in a row.'],
+    association: ['Data association', 'Deciding which of several candidate detections is your target. The simplest rule, nearest neighbour, takes the one closest to the prediction, which is dangerous when the prediction itself is wrong: it confirms whatever the filter already believes.'],
+    faultdetect: ['Fault detection', 'Checking one sensor against an independent one to catch it failing. Here: each GPU answer is compared with the local reading from the same moment, and the local camera is muted when they disagree by more than it normally does.'],
     deadreckoning: ['Dead reckoning', 'Predicting where something is from its last known position, speed and heading. Named after ship navigation without landmarks.'],
   };
 

@@ -67,6 +67,87 @@ export const DEFAULTS = {
     //     the velocity it projects with.
     // Rewind decides all of this in capture order during replay, so it stays order-independent.
     maxSpeedMps: 6,
+    // Data association (the fix for the GPU's streaks of wrong picks: its top detection is
+    // sometimes a pale ball for several frames in a row, while the real ball is still in its
+    // list, scored lower). A measurement may carry `alts`: the other candidates from the same
+    // frame (Measurement.alts). With associate on, the two Kalman filters use alts as a
+    // FALLBACK that may update the filter but never speaks for the authority:
+    //   - the primary is gated first, exactly as without alts. Passes: update with it, done
+    //     (alts are ignored even if one is nearer).
+    //   - primary gated: take the alt with the smallest d2 (ties: higher score). If it passes
+    //     the gate, update with it and count stats.associated. The reading still counts as
+    //     gated (its primary was rejected).
+    //   - the authority bookkeeping then follows the PRIMARY alone, as if there were no alts:
+    //     reachability (rule 1) of the primary, implausible / streak advance, lastAuth, the
+    //     anchor, and a recovery reset onto the primary (which overrides any alt update made
+    //     on that same reading; that reading is then not counted as associated).
+    //   - a filter that is not started yet starts from the primary.
+    // Why alts can't vouch: every GPU frame carries low-scored junk all over the floor, so a
+    // filter that drifted (the local detector dragged it onto a dark square) almost always
+    // finds an alt next to itself. Measured on live recordings (data/recordings/alts,
+    // estimate-zigzag-s1): when accepting an alt reset the streak, the filter never got
+    // pulled back (11.6 s more than 1 m off, rmse 21 -> 219 cm). Nearest-neighbour
+    // association confirms what the filter already believes; only the primary's
+    // persistence can overrule it. (An alt can still update a drifted filter while its
+    // reachable primary builds that streak, so drift can grow for a few readings; the
+    // recovery bounds it. And filter on arrival inherits its own bug here: each extra tight
+    // GPU update makes the next stale readings look like outliers to it, so on live data
+    // association can add 20-40 cm to its worst moment. Rewind never regressed.)
+    // associate off, or a measurement without alts: exactly the rule without association.
+    // The other three estimators always use the primary. Rewind re-decides all of it during
+    // replay, so it stays order-independent.
+    associate: true,
+    // Cross-check of the local detector against the GPU (the fix for the local detector's
+    // decoy lock-ons). The live local detector has two modes: on the ball (about 1-2 cm
+    // off) or locked onto a dark square (0.3-3 m off), never "30 cm off" like its sigma
+    // says. Once it has dragged the filter onto a decoy its readings look normal to the
+    // gate, and when the GPU goes quiet the gate widens until it lets any decoy in. The
+    // GPU is a second opinion it can't drag, so the two Kalman filters judge one against
+    // the other (textbook: fault detection and isolation with a redundant reference sensor):
+    //   1. Every local reading is remembered (the last 16), whether the gate took it or not.
+    //   2. Check: a GPU primary that is reachable (speed-limit rule 1), on a started filter,
+    //      is compared with the stored local reading nearest in capture time, within
+    //      maxDtMs. They disagree by r meters. Tolerance = max(3 * GPU sigma, mult * the
+    //      median of the last `window` disagreements that PASSED); until 5 have passed, the
+    //      median comes from the sigmas (sqrt(2 ln 2) * hypot(local, GPU)). r <= tolerance
+    //      passes. Only passes are learned, so a decoy is never learned as normal noise.
+    //      No local reading that close in time: the verdict stays as it was.
+    //   3. After a failed check, local readings captured within muteMs of that GPU photo are
+    //      rejected before the gate (counted in stats.gated). Later ones, until a check
+    //      passes again, must also pass the gate computed as if the filter's position sigma
+    //      were at most rejoinSigmaM (an absolute yardstick: the normal gate widens while the
+    //      GPU is quiet, which is when a decoy slips in). Why the mute expires: live, GPU
+    //      answers sometimes arrive 900 ms late; a mute that waits for the next GPU answer
+    //      left the filter coasting blind while the local detector was right on the ball
+    //      (localcheck/on-estimate-wander-s1: rewind 11.9 cm with the check off, 16.3 with a
+    //      mute that never expires, 11.1 with muteMs 300). muteMs Infinity = never expires.
+    //   4. The GPU reading that failed the check is accepted without the gate (streak
+    //      reset, new anchor) if the anchor is at most freshMs old: the filter disagreed
+    //      with it only because the local detector, now caught, had dragged it. With an
+    //      older anchor (a stale anchor makes a pale ball 3 m away "reachable") the usual
+    //      gate, association and recovery decide.
+    // On live data the learned spread is 1-2 cm, so the tolerance sits at the 0.15 m floor;
+    // on the simulated local detector (honest 0.3 m noise) it is about 1.4 m and almost never
+    // fails. Measured on the 22 live recordings in data/recordings (replay, open loop:
+    // the local detector's search hint came from the old estimate), rewind: rmse median /
+    // worst 18.3 / 36.0 -> 14.9 / 20.8 cm, max error 148 / 274 -> 93 / 185 cm, worst time
+    // more than 1 m off 1.6 -> 0.25 s; better on 19 files, none worse, no file's max worse
+    // by more than 0.2 cm; filter on arrival rmse 37.0 / 49.5 -> 36.3 / 49.1 cm. The sim
+    // bench is unchanged to within 0.01 cm (it has no decoys to catch). It costs about 1%
+    // of on-ball local readings (muted for ~100 ms after one bad frame).
+    // Live A/B (data/recordings/localcheck, 6 usable runs, 2 spoiled by GPU timeouts) and
+    // replay on all 28 recordings with muteMs 300 / rejoinSigmaM 0.3: rewind rmse median /
+    // worst 18.3 / 36.0 -> 14.9 / 20.8 cm, max 149 / 274 -> 95 / 182 cm, no file worse
+    // than with the check off; flat for muteMs 150-500 and rejoinSigmaM 0.2-0.4.
+    // Filter on arrival pays for its own bug here: a caught GPU answer is believed at
+    // ARRIVAL time, and the local detector (its only fresh sensor) is muted, so on two live
+    // runs with long GPU latency it got worse (worst rmse 53 -> 89 cm). Both filters keep
+    // the same rules on purpose: the only difference between them stays WHEN they apply.
+    // It needs the speed limit: with maxSpeedMps 0 it is off too. localCheck null (or
+    // mult 0) turns it off and restores the previous behaviour exactly. Rewind re-decides
+    // all of it in capture order on every replay (its memory is in the snapshots), so it
+    // stays order-independent.
+    localCheck: { mult: 4, window: 20, maxDtMs: 50, freshMs: 350, muteMs: 300, rejoinSigmaM: 0.3 },
   },
 
   chartWindowMs: 10000,   // rolling window for rmse and series
@@ -77,6 +158,11 @@ export const DEFAULTS = {
     url: 'http://localhost:8765', query: 'a black ball', minScore: 0.15, maxInFlight: 4,
     remoteSigmaM: 0.05, localSigmaM: 0.30, localGateM: 3.0, localThreshold: 80,
     localHint: 'estimate',  // local detector searches near: 'estimate' (active estimator, feeds back) | 'own' (its last hit)
+    // Remote alts: the driver attaches the GPU's other detections (dets after the best one)
+    // with score >= altMinScore, best first, at most maxAlts, to the remote measurement as
+    // Measurement.alts. The primary still needs minScore; a frame whose best det is below
+    // minScore is a miss and sends nothing, alts included.
+    altMinScore: 0.10, maxAlts: 5,
   },
 };
 
@@ -102,6 +188,9 @@ export const ESTIMATOR_IDS = ESTIMATORS.map((e) => e.id);
  * @property {number} x          measured position (truth at tCapture + noise)
  * @property {number} y
  * @property {number} sigma      the sensor's noiseM (1-sigma, meters) — estimators may use it
+ * @property {{x:number, y:number, score:number}[]} [alts]  optional: other candidates from the
+ *   same frame, best first, same sigma as the primary (estimators.associate). Simulated sensors
+ *   never set it. world.inject passes it through, view().recent and recordings keep it.
  *
  * @typedef {Object} Estimate
  * @property {number} x
@@ -114,7 +203,7 @@ export const ESTIMATOR_IDS = ESTIMATORS.map((e) => e.id);
  * @property {string} id
  * @property {(m:Measurement, nowMs:number) => void} onMeasurement   called in arrival order
  * @property {(nowMs:number) => (Estimate|null)} estimate           null until it has data
- * @property {() => {rewinds:number, replayed:number, dropped:number, gated:number, recoveries:number, implausible:number}} stats
+ * @property {() => {rewinds:number, replayed:number, dropped:number, gated:number, recoveries:number, implausible:number, associated:number}} stats
  * @property {() => void} reset
  *
  * @typedef {Object} WorldView    returned by world.view(); plain data, safe to read every frame
@@ -129,7 +218,7 @@ export const ESTIMATOR_IDS = ESTIMATORS.map((e) => e.id);
  * @property {Object<string, number|null>} err                 |est - truth| now, meters
  * @property {Object<string, number|null>} rmse                over the last chartWindowMs
  * @property {Object<string, number>} chase                    |robot - truth| now, meters
- * @property {Object<string, {rewinds:number,replayed:number,dropped:number,gated:number,recoveries:number,implausible:number}>} stats
+ * @property {Object<string, {rewinds:number,replayed:number,dropped:number,gated:number,recoveries:number,implausible:number,associated:number}>} stats
  * @property {{t:number[], err:Object<string, (number|null)[]>}} series   sampled every 50 ms over chartWindowMs
  */
 

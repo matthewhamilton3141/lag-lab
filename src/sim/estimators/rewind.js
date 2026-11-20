@@ -18,25 +18,35 @@
 // The authority's "rejected N times in a row" counter is part of the filter state, so
 // it is saved in every snapshot and restored by a rewind: a recovery is also decided
 // in capture order, as if every measurement had arrived on time.
+// The speed limit (is this GPU answer even reachable?) and data association (which of
+// the GPU's detections is the ball?) are decided the same way: by the filter at that
+// capture time, again on every replay, and their memory (the anchor) lives in the
+// snapshots too. So does the cross-check of the local detector against the GPU
+// (estimators.localCheck): the recent local readings, the learned disagreements and
+// the verdict are filter state, saved in every snapshot and re-decided on every replay.
 // Same inputs in the same capture order -> same decisions -> the order-independence
-// above still holds, recoveries included.
+// above still holds, recoveries, implausible readings and associations included.
 
 import { createKF, cloneKF, peekKF, applyGated } from './kf.js';
 
 export function createRewind(getConfig) {
-  // entries: [{ m, snap, gated, recovered }] sorted by (tCapture, id).
-  //   snap      = the filter right after m was applied (or skipped)
-  //   gated     = whether m was rejected as an outlier the last time it was applied
-  //   recovered = whether applying m made the filter reset onto the authority
+  // entries: [{ m, snap, gated, recovered, implausible, associated }] sorted by (tCapture, id).
+  //   snap        = the filter right after m was applied (or skipped)
+  //   gated       = whether m was rejected as an outlier the last time it was applied
+  //   recovered   = whether applying m made the filter reset onto the authority
+  //   implausible = whether m was an unreachable authority reading (a teleport)
+  //   associated  = whether the filter used one of m's alts instead of its primary
+  // (all four are the LATEST decision: a replay can flip any of them)
   let entries = [];
   let base = null;   // filter state after the last measurement pruned from the history
   let cur = createKF();
   let rewinds = 0, replayed = 0, dropped = 0;
-  let prunedGated = 0, prunedRecoveries = 0; // decisions that have since left the history
+  // decisions that have since left the history
+  let prunedGated = 0, prunedRecoveries = 0, prunedImplausible = 0, prunedAssociated = 0;
 
   const q = () => getConfig().estimators.accelNoise;
 
-  /** Apply m to filter k in place, at its capture time. Returns { gated, recovered }. */
+  /** Apply m to filter k in place, at its capture time. Returns { gated, recovered, implausible, associated }. */
   function apply(k, m) {
     // (The earliest measurement in capture order starts the filter, whichever sensor
     // it came from: there is no prediction to gate it on.)
@@ -51,6 +61,8 @@ export function createRewind(getConfig) {
       // Its decisions are final now: it can't be replayed again.
       if (e.gated) prunedGated++;
       if (e.recovered) prunedRecoveries++;
+      if (e.implausible) prunedImplausible++;
+      if (e.associated) prunedAssociated++;
     }
   }
 
@@ -70,20 +82,19 @@ export function createRewind(getConfig) {
       if (i === entries.length) {
         // In order: the normal fast path.
         const r = apply(cur, m);
-        entries.push({ m, snap: cloneKF(cur), gated: r.gated, recovered: r.recovered });
+        entries.push({ m, snap: cloneKF(cur), ...decisions(r) });
         return;
       }
 
       // Out of order: rewind to just before m, then replay.
       rewinds++;
       const k = i > 0 ? cloneKF(entries[i - 1].snap) : base ? cloneKF(base) : createKF();
-      entries.splice(i, 0, { m, snap: null, gated: false, recovered: false });
+      entries.splice(i, 0, { m, snap: null, ...decisions({}) });
       for (let j = i; j < entries.length; j++) {
-        // Re-decide the gate (and any recovery) here: the filter at this capture time
-        // may now be different.
+        // Re-decide the gate (and any recovery, teleport or association) here: the filter
+        // at this capture time may now be different.
         const r = apply(k, entries[j].m);
-        entries[j].gated = r.gated;
-        entries[j].recovered = r.recovered;
+        Object.assign(entries[j], decisions(r));
         entries[j].snap = cloneKF(k);
         if (j > i) replayed++;
       }
@@ -94,21 +105,29 @@ export function createRewind(getConfig) {
     },
     // gated = measurements currently rejected, using each one's LATEST decision (a
     // replay can flip it either way), plus the ones that left the history rejected.
-    // recoveries is counted the same way.
+    // recoveries, implausible and associated are counted the same way.
     stats: () => ({
       rewinds, replayed, dropped,
       gated: prunedGated + entries.filter((e) => e.gated).length,
       recoveries: prunedRecoveries + entries.filter((e) => e.recovered).length,
+      implausible: prunedImplausible + entries.filter((e) => e.implausible).length,
+      associated: prunedAssociated + entries.filter((e) => e.associated).length,
     }),
     reset() {
       entries = [];
       base = null;
       cur = createKF();
-      rewinds = replayed = dropped = prunedGated = prunedRecoveries = 0;
+      rewinds = replayed = dropped = 0;
+      prunedGated = prunedRecoveries = prunedImplausible = prunedAssociated = 0;
     },
     /** For tests/debugging: how many measurements are in the history right now. */
     historySize: () => entries.length,
   };
+}
+
+/** The per-entry decision flags from an applyGated result (false when missing). */
+function decisions(r) {
+  return { gated: !!r.gated, recovered: !!r.recovered, implausible: !!r.implausible, associated: !!r.associated };
 }
 
 function cmp(a, b) {

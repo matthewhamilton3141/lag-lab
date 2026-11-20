@@ -6,11 +6,16 @@
 // so one noisy frame doesn't throw it off. Then: estimate = that point + velocity
 // × (now − newest capture time). Great while the target goes straight; at a sharp
 // turn it keeps going the old way (overshoot) until the line catches up.
+//
+// Speed limit (estimators.maxSpeedMps): two noisy captures close together can make the
+// line steep enough to "say" 10 m/s. Nothing here moves that fast, so the velocity it
+// projects with (and reports) is scaled down to the limit. Only the primary of a
+// measurement is used; m.alts (other detections) are ignored.
 
 const REGRESS_MS = 250;
 const MIN_SPAN_MS = 30;
 
-export function createExtrap() {
+export function createExtrap(getConfig) {
   let buf = []; // sorted by (tCapture, id)
 
   return {
@@ -26,6 +31,13 @@ export function createExtrap() {
       if (buf.length === 0) return null;
       const newest = buf[buf.length - 1];
       const f = fit(buf, newest.tCapture) ?? { x: newest.x, y: newest.y, vx: 0, vy: 0 };
+      const vmax = getConfig?.().estimators?.maxSpeedMps;
+      const v = Math.hypot(f.vx, f.vy);
+      if (vmax > 0 && v > vmax) {
+        // Same direction, top speed. (0 = limit off.)
+        f.vx *= vmax / v;
+        f.vy *= vmax / v;
+      }
       const age = Math.max(0, nowMs - newest.tCapture) / 1000;
       return {
         x: f.x + f.vx * age,
@@ -35,7 +47,8 @@ export function createExtrap() {
         sigma: newest.sigma,
       };
     },
-    stats: () => ({ rewinds: 0, replayed: 0, dropped: 0, gated: 0, recoveries: 0 }), // no filter, nothing to gate or recover
+    // No filter: nothing to gate, recover, rule implausible, or associate (alts are ignored).
+    stats: () => ({ rewinds: 0, replayed: 0, dropped: 0, gated: 0, recoveries: 0, implausible: 0, associated: 0 }),
     reset() {
       buf = [];
     },

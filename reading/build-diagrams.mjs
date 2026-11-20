@@ -349,6 +349,45 @@ D['ladder-rewind'] = svg(680, 230, 'Rewind and replay: each result is applied at
     s);
 }
 
+// 18. Section 10: checking the local camera against the GPU ------------------------------
+// Local readings 30 a second (top), GPU answers 10 a second (bottom). Each GPU answer is
+// compared with the local reading taken at the same moment. Circle = on the ball, square =
+// on a dark square; filled = used by the filter, hollow = muted by the check.
+{
+  const X0 = 150, DX = 28, LY = 70, GY = 170;
+  const lx = (i) => X0 + i * DX;
+  // b: on the ball, used; s: on a square, used; S: on a square, muted; B: on the ball, muted
+  const pat = 'bbbbbsSSSSSBbbbbbb';
+  const sq = (x, y, cls) => `<rect x="${x - 5.5}" y="${y - 5.5}" width="11" height="11" rx="1.5" class="${cls}"/>`;
+  let s = '';
+  s += line(X0 - 18, LY, lx(17) + 18, LY, 'mu') + text(20, LY - 3, 'Local camera') + text(20, LY + 13, '30 a second', 'start', 'm s');
+  s += line(X0 - 18, GY, lx(17) + 18, GY, 'mu') + text(20, GY - 3, 'GPU') + text(20, GY + 13, '10 a second', 'start', 'm s');
+  for (let i = 0; i < pat.length; i++) {
+    const c = pat[i];
+    if (c === 'b') s += dot(lx(i), LY, 5);
+    else if (c === 'B') s += ring(lx(i), LY, 5.5);
+    else s += sq(lx(i), LY, c === 's' ? 'fillbox' : 'hollow');
+  }
+  const checks = [
+    [0, 'agree', ''], [3, 'agree', ''], [6, '1.6 m apart:', 'mute the local'],
+    [9, 'still apart', ''], [12, 'agree again:', 'unmute'], [15, 'agree', ''],
+  ];
+  for (const [i, a, b] of checks) {
+    s += line(lx(i), GY - 7, lx(i), LY + 9, 'mu dash') + dot(lx(i), GY, 5);
+    s += text(lx(i), GY + 24, a, 'middle', 's');
+    if (b) s += text(lx(i), GY + 39, b, 'middle', 'm s');
+  }
+  s += line(lx(6) - 8, 36, lx(11) + 8, 36, 'mu', ' marker-start="url(#ah)" marker-end="url(#ah)"') +
+    text((lx(6) + lx(11)) / 2, 28, 'muted until the GPU agrees again', 'middle', 'm s');
+  s += text(lx(5), 52, 'lock-on', 'middle', 'm s');
+  // legend
+  s += dot(X0, 252, 5) + text(X0 + 12, 256, 'on the ball, used', 'start', 's');
+  s += sq(X0 + 150, 252, 'fillbox') + text(X0 + 162, 256, 'on a dark square, used', 'start', 's');
+  s += ring(X0 + 330, 252, 5.5) + sq(X0 + 348, 252, 'hollow') + text(X0 + 360, 256, 'muted by the check', 'start', 's');
+  D.localcheck = svg(680, 272, 'Checking the local camera against the GPU: each GPU answer is compared with the local reading from the same moment; when they are 1.6 m apart the local camera is muted, and it is used again once a later GPU answer agrees with it',
+    s);
+}
+
 // Write ------------------------------------------------------------------------------
 let html = await readFile(file, 'utf8');
 let n = 0;

@@ -8,12 +8,14 @@
 // a measurement is applied. (Because it judges each reading at the wrong time, honest
 // remote readings often look surprising to it, so its gate and recoveries fire far
 // more often than rewind's. That is part of the bug, not a separate one.)
+// The speed limit, data association and the cross-check of the local detector against
+// the GPU (kf.js) apply here too, for the same reason.
 
 import { createKF, peekKF, applyGated } from './kf.js';
 
 export function createKfArrival(getConfig) {
   let k = createKF();
-  let gated = 0, recoveries = 0;
+  let gated = 0, recoveries = 0, implausible = 0, associated = 0;
   return {
     id: 'kf-arrival',
     onMeasurement(m, nowMs) {
@@ -22,14 +24,16 @@ export function createKfArrival(getConfig) {
       const r = applyGated(k, m, t, getConfig().estimators);
       if (r.gated) gated++;          // too far from the prediction to be believable: skipped
       if (r.recovered) recoveries++; // ...but the authority insisted, so the filter reset onto it
+      if (r.implausible) implausible++; // a GPU answer the ball could not have reached: a teleport
+      if (r.associated) associated++;   // used one of the GPU's other detections, not its top pick
     },
     estimate(nowMs) {
       return peekKF(k, nowMs, getConfig().estimators.accelNoise);
     },
-    stats: () => ({ rewinds: 0, replayed: 0, dropped: 0, gated, recoveries }),
+    stats: () => ({ rewinds: 0, replayed: 0, dropped: 0, gated, recoveries, implausible, associated }),
     reset() {
       k = createKF();
-      gated = recoveries = 0;
+      gated = recoveries = implausible = associated = 0;
     },
   };
 }

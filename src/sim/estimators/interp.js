@@ -10,6 +10,14 @@
 // With fewer than two captures in the window we fall back to plain blending
 // between the bracketing pair, and we clamp to the newest capture if the moment
 // is newer than everything we have.
+//
+// Speed limit (estimators.maxSpeedMps, rule 3): the velocity here is a slope between
+// noisy captures, and two of them close together can "say" 30 m/s even though nothing
+// in this world moves faster than the limit. The robot chasing this estimate adds the
+// velocity to its command, so a wild slope makes it lunge. The reported velocity is
+// scaled down to the limit, same direction (0 = limit off). Position is not touched:
+// interp never projects forward with its velocity, it only reads between captures.
+// Only the primary of a measurement is used; m.alts (other detections) are ignored.
 
 const KEEP_EXTRA_MS = 1000;
 const HALF_WINDOW_MS = 80;
@@ -27,36 +35,50 @@ export function createInterp(getConfig) {
       while (buf.length > 2 && buf[1].tCapture < cutoff) buf.shift();
     },
     estimate(nowMs) {
-      if (buf.length === 0) return null;
-      const tq = nowMs - getConfig().estimators.interpDelayMs;
-      const newest = buf[buf.length - 1];
-      if (tq >= newest.tCapture) return at(newest, buf.length >= 2 ? slope(buf[buf.length - 2], newest) : null);
-      if (tq <= buf[0].tCapture) return at(buf[0], buf.length >= 2 ? slope(buf[0], buf[1]) : null);
-
-      const win = buf.filter((m) => Math.abs(m.tCapture - tq) <= HALF_WINDOW_MS);
-      const fit = win.length >= 2 ? lineFit(win, tq) : null;
-      if (fit) return fit;
-
-      // first capture strictly after tq
-      let hi = 1;
-      while (buf[hi].tCapture <= tq) hi++;
-      const a = buf[hi - 1], b = buf[hi];
-      const span = b.tCapture - a.tCapture;
-      const u = span > 0 ? (tq - a.tCapture) / span : 1;
-      const v = slope(a, b);
-      return {
-        x: a.x + (b.x - a.x) * u,
-        y: a.y + (b.y - a.y) * u,
-        vx: v ? v.vx : 0,
-        vy: v ? v.vy : 0,
-        sigma: Math.max(a.sigma, b.sigma),
-      };
+      const e = raw(nowMs);
+      if (!e) return null;
+      const vmax = getConfig().estimators.maxSpeedMps;
+      const v = Math.hypot(e.vx, e.vy);
+      if (vmax > 0 && v > vmax) {
+        e.vx *= vmax / v;
+        e.vy *= vmax / v;
+      }
+      return e;
     },
-    stats: () => ({ rewinds: 0, replayed: 0, dropped: 0, gated: 0, recoveries: 0 }), // no filter, nothing to gate or recover
+    // No filter: nothing to gate, recover, rule implausible, or associate (alts are ignored).
+    stats: () => ({ rewinds: 0, replayed: 0, dropped: 0, gated: 0, recoveries: 0, implausible: 0, associated: 0 }),
     reset() {
       buf = [];
     },
   };
+
+  /** The estimate before the speed limit: a point on (or between) the captures, plus a slope. */
+  function raw(nowMs) {
+    if (buf.length === 0) return null;
+    const tq = nowMs - getConfig().estimators.interpDelayMs;
+    const newest = buf[buf.length - 1];
+    if (tq >= newest.tCapture) return at(newest, buf.length >= 2 ? slope(buf[buf.length - 2], newest) : null);
+    if (tq <= buf[0].tCapture) return at(buf[0], buf.length >= 2 ? slope(buf[0], buf[1]) : null);
+
+    const win = buf.filter((m) => Math.abs(m.tCapture - tq) <= HALF_WINDOW_MS);
+    const fit = win.length >= 2 ? lineFit(win, tq) : null;
+    if (fit) return fit;
+
+    // first capture strictly after tq
+    let hi = 1;
+    while (buf[hi].tCapture <= tq) hi++;
+    const a = buf[hi - 1], b = buf[hi];
+    const span = b.tCapture - a.tCapture;
+    const u = span > 0 ? (tq - a.tCapture) / span : 1;
+    const v = slope(a, b);
+    return {
+      x: a.x + (b.x - a.x) * u,
+      y: a.y + (b.y - a.y) * u,
+      vx: v ? v.vx : 0,
+      vy: v ? v.vy : 0,
+      sigma: Math.max(a.sigma, b.sigma),
+    };
+  }
 }
 
 function cmp(a, b) {

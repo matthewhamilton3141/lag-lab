@@ -5,13 +5,25 @@
 //   node scripts/replay.mjs <files...> [--patch '{"estimators":{"gateChi2":12}}'] [--ab]
 //
 //   --patch <json>  a config patch applied over each recording's own settings
-//   --ab            also compare three outlier rules on every file, paired:
-//                     old rule  authorityRecover 0: the remote model is never gated
-//                     new rule  authorityRecover 3: gated, but 3 rejections in a row reset onto it
-//                     no gate   gateChi2 0: every reading goes in
-//                   then the median and the worst file for each. The old and new rules use
-//                   the contract's gate (9.21) even on a recording made with --gate 0,
-//                   unless --patch sets gateChi2.
+//   --ab            also compare five rules on every file, paired. All five use the gate
+//                   at 9.21 and authorityRecover 3 (the GPU is gated, 3 rejections in a
+//                   row reset onto it), even on a recording made with other settings,
+//                   unless --patch sets those two. The first four have the cross-check
+//                   (estimators.localCheck) off, unless --patch turns it on:
+//                     persist  maxSpeedMps 0, associate off: last round's rule, persistence only
+//                     speed    maxSpeedMps 6: a teleport (a GPU answer too far away to be
+//                              reachable) doesn't count toward a recovery, velocities capped
+//                     assoc    associate on: the filter may take one of the GPU's runner-up
+//                              detections (alts) when the top pick doesn't fit
+//                     both     speed limit and association together
+//                     check    both, plus the cross-check: at every GPU answer, compare
+//                              it with the local reading from the same moment; if they
+//                              disagree, mute the local detector until they agree again,
+//                              and believe that GPU answer (the current defaults)
+//                   then the median and the worst file for each, and on how many files
+//                   'both' beat 'persist' and 'check' beat 'both'. Association needs alts in the recording, which
+//                   only version-2 recordings of live GPU runs have; on a file without
+//                   them 'assoc' scores exactly like 'persist' and 'both' like 'speed'.
 //
 // Replay is open loop: the readings are fixed. In a live run the local detector searches
 // near the estimate, so a different rule could have changed what it saw next. Replay
@@ -21,15 +33,24 @@ import { readFileSync } from 'node:fs';
 import { basename } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DEFAULTS, ESTIMATORS, mergeConfig } from '../src/contracts.js';
-import { replayRecording } from '../src/sim/replay.js';
+import { replayRecording, countWithAlts } from '../src/sim/replay.js';
 
 const HELP = 'usage: node scripts/replay.mjs <recording.json ...> [--patch \'{json}\'] [--ab]';
-const FILTERS = ['rewind', 'kf-arrival']; // the only two that gate, so the only two the A/B changes
+// The A/B table: the two Kalman filters (gate, recovery, speed limit, association) and
+// dead reckoning (only the speed limit's velocity cap, rule 3, touches it).
+const AB_IDS = ['rewind', 'kf-arrival', 'extrap'];
+
+// Pinned, not read from DEFAULTS: the A/B compares these exact rules, whatever a
+// recording (or a later change to DEFAULTS) says. --patch can still override them.
+const AB_BASE = { gateChi2: 9.21, authorityRecover: 3, localCheck: null };
+const CHECK = DEFAULTS.estimators.localCheck; // the contract's cross-check, whatever its current settings
 
 export const VARIANTS = [
-  { key: 'old', label: 'old rule (0)', patch: { estimators: { authorityRecover: 0 } } },
-  { key: 'new', label: 'new rule (3)', patch: { estimators: { authorityRecover: 3 } } },
-  { key: 'off', label: 'no gate', patch: { estimators: { gateChi2: 0 } } },
+  { key: 'persist', label: 'persist', patch: { estimators: { maxSpeedMps: 0, associate: false } } },
+  { key: 'speed', label: 'speed', patch: { estimators: { maxSpeedMps: 6, associate: false } } },
+  { key: 'assoc', label: 'assoc', patch: { estimators: { maxSpeedMps: 0, associate: true } } },
+  { key: 'both', label: 'both', patch: { estimators: { maxSpeedMps: 6, associate: true } } },
+  { key: 'check', label: 'check', patch: { estimators: { maxSpeedMps: 6, associate: true, localCheck: CHECK } } },
 ];
 
 function parseArgs(argv) {
@@ -49,14 +70,15 @@ function parseArgs(argv) {
 
 /**
  * The A/B on a list of recordings. Returns, per file, the rows of each variant:
- *   [{ name, rec, rows: { old: rows, new: rows, off: rows } }]
- * The gate is switched on at the contract's value first (unless `patch` sets it), then
- * `patch`, then the variant.
+ *   [{ name, rec, withAlts, rows: { persist: rows, speed: rows, assoc: rows, both: rows, check: rows } }]
+ * withAlts: how many of the file's readings carry alts (0 = association can't change anything).
+ * Order: the recording's own settings, then AB_BASE (gate 9.21, authorityRecover 3),
+ * then `patch`, then the variant.
  */
 export function runAB(recs, patch = {}) {
-  const base = mergeConfig({ estimators: { gateChi2: DEFAULTS.estimators.gateChi2 } }, patch);
+  const base = mergeConfig({ estimators: AB_BASE }, patch);
   return recs.map(({ name, rec }) => ({
-    name, rec,
+    name, rec, withAlts: countWithAlts(rec),
     rows: Object.fromEntries(VARIANTS.map((v) => [v.key, byId(replayRecording(rec, mergeConfig(base, v.patch), warm(rec)))])),
   }));
 }
@@ -83,36 +105,50 @@ function describe(name, rec) {
   const bits = [
     `seed ${m.seed ?? '?'}`, m.motion ?? '?', `${sec(m.durationMs)} s`, live,
     `gate ${m.gate > 0 ? m.gate : 'off'}`, `hint ${m.hint ?? '?'}`,
-    `${rec.measurements.length} readings`,
+    `${rec.measurements.length} readings`, altsNote(rec),
   ];
   return `${name}: ${bits.join(', ')}${m.model ? `\n  model ${m.model}` : ''}${m.date ? `, recorded ${m.date}` : ''}`;
+}
+
+/** "N with alts", spelled out for files that can't have any (version 1). */
+function altsNote(rec) {
+  const n = countWithAlts(rec);
+  const v = rec.version ?? 1;
+  if (v < 2) return `0 with alts (version-1 recording: no alts, so association can't show here)`;
+  return n ? `${n} with alts` : '0 with alts (association can\'t change anything here)';
 }
 
 function printFile(name, rec, patch) {
   const rows = replayRecording(rec, patch, warm(rec)).sort((a, b) => a.rmse - b.rmse);
   console.log(`\n${describe(name, rec)}`);
   if (Object.keys(patch).length) console.log(`  patch ${JSON.stringify(patch)}`);
-  console.log(`\n  ${pad('estimator', 20)}${lpad('rmse', 8)}${lpad('p95', 8)}${lpad('max', 8)}${lpad('>1 m s', 8)}${lpad('gated', 7)}${lpad('recov', 7)}`);
-  console.log(`  ${'-'.repeat(66)}`);
+  console.log(`\n  ${pad('estimator', 20)}${lpad('rmse', 8)}${lpad('p95', 8)}${lpad('max', 8)}${lpad('>1 m s', 8)}${lpad('gated', 7)}${lpad('recov', 7)}${lpad('implaus', 9)}${lpad('assoc', 7)}`);
+  console.log(`  ${'-'.repeat(82)}`);
   for (const r of rows) {
-    console.log(`  ${pad(r.label, 20)}${lpad(cm(r.rmse), 8)}${lpad(cm(r.p95), 8)}${lpad(cm(r.max), 8)}${lpad(sec(r.msOver1m), 8)}${lpad(r.gated, 7)}${lpad(r.recoveries, 7)}`);
+    console.log(`  ${pad(r.label, 20)}${lpad(cm(r.rmse), 8)}${lpad(cm(r.p95), 8)}${lpad(cm(r.max), 8)}${lpad(sec(r.msOver1m), 8)}${lpad(r.gated, 7)}${lpad(r.recoveries, 7)}${lpad(r.implausible, 9)}${lpad(r.associated, 7)}`);
   }
 }
 
 function printAB(results, patch) {
   const n = results.length;
-  console.log(`\nA/B: three outlier rules on the same ${n} recording${n === 1 ? '' : 's'}`);
+  const W = 25;
+  console.log(`\nA/B: five rules on the same ${n} recording${n === 1 ? '' : 's'}, all with ${JSON.stringify(AB_BASE)}`);
   console.log(`  ${VARIANTS.map((v) => `${v.label} = ${JSON.stringify(v.patch.estimators)}`).join('; ')}`);
   if (Object.keys(patch).length) console.log(`  plus patch ${JSON.stringify(patch)}`);
-  console.log('  Newest arrival, Interpolate and Dead reckoning take every reading, so they score the same under all three.');
-  for (const id of FILTERS) {
+  console.log('  Newest arrival and Interpolate take every reading and never project with a velocity, so their errors score the same under all five.');
+  const noAlts = results.filter((f) => !f.withAlts).map((f) => f.name);
+  if (noAlts.length) {
+    console.log(`  No reading carries alts in ${noAlts.length === n ? 'any of these files' : noAlts.join(', ')}: there 'assoc' = 'persist' and 'both' = 'speed'.`);
+    console.log('  (Version-1 recordings never have alts; record a new live run to see association.)');
+  }
+  for (const id of AB_IDS) {
     console.log(`\n  ${labelOf[id]}: rmse / max in cm, time more than 1 m off in s, recoveries`);
-    console.log(`  ${pad('file', 28)}${VARIANTS.map((v) => lpad(v.label, 26)).join('')}`);
-    console.log(`  ${'-'.repeat(28 + 26 * VARIANTS.length)}`);
+    console.log(`  ${pad('file', 28)}${VARIANTS.map((v) => lpad(v.label, W)).join('')}`);
+    console.log(`  ${'-'.repeat(28 + W * VARIANTS.length)}`);
     for (const f of results) {
       const cells = VARIANTS.map((v) => {
         const r = f.rows[v.key][id];
-        return lpad(`${cm(r.rmse)} / ${cm(r.max)}  ${sec(r.msOver1m)}  ${r.recoveries}`, 26);
+        return lpad(`${cm(r.rmse)} / ${cm(r.max)}  ${sec(r.msOver1m)}  ${r.recoveries}`, W);
       });
       console.log(`  ${pad(f.name.slice(0, 27), 28)}${cells.join('')}`);
     }
@@ -120,17 +156,26 @@ function printAB(results, patch) {
       for (const [what, pick, fmt] of [['rmse cm', (r) => r.rmse, cm], ['max cm', (r) => r.max, cm], ['>1 m s', (r) => r.msOver1m, sec]]) {
         const cells = VARIANTS.map((v) => {
           const mw = medianWorst(results.map((f) => pick(f.rows[v.key][id])));
-          return lpad(`${fmt(mw.median)} / ${fmt(mw.worst)}`, 26);
+          return lpad(`${fmt(mw.median)} / ${fmt(mw.worst)}`, W);
         });
         console.log(`  ${pad(`${what}: median / worst`, 28)}${cells.join('')}`);
       }
     }
-    // Paired: on how many files did the new rule beat the old one?
-    const better = results.filter((f) => f.rows.new[id].rmse < f.rows.old[id].rmse).length;
-    const same = results.filter((f) => f.rows.new[id].rmse === f.rows.old[id].rmse).length;
-    console.log(`  new rule vs old rule, rmse: better on ${better}, same on ${same}, worse on ${n - better - same} of ${n}`);
+    // Paired: on how many files did both fixes together beat persistence alone, and
+    // did the cross-check beat both?
+    for (const [a, b] of [['both', 'persist'], ['check', 'both']]) {
+      const p = pairedCount(results, id, a, b);
+      console.log(`  ${a} vs ${b}, rmse: better on ${p.better}, same on ${p.same}, worse on ${p.worse} of ${n}`);
+    }
   }
   console.log('');
+}
+
+/** Paired comparison of variant `a` against `b` on one estimator: files where a's rmse is lower / equal / higher. */
+export function pairedCount(results, id, a, b) {
+  const better = results.filter((f) => f.rows[a][id].rmse < f.rows[b][id].rmse).length;
+  const same = results.filter((f) => f.rows[a][id].rmse === f.rows[b][id].rmse).length;
+  return { better, same, worse: results.length - better - same };
 }
 
 // ------------------------------------------------------------------- main

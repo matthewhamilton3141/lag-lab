@@ -1,5 +1,6 @@
 // Live results: runs the real sim (src/sim/bench.js) in the browser and draws a table + chart,
-// then replays two recorded live runs (src/sim/replay.js) under three outlier rules (section 9).
+// then replays recorded live runs (src/sim/replay.js): two under section 9's three outlier rules,
+// and three of the newer ones (data/recordings/alts) under section 10's four rules.
 // Contract (src/contracts.js):
 //   runBench({ config?, durationMs, seeds }) -> [{ id, label, rmse, p95, chaseRmse, rewinds, dropped }]
 //   runSweep({ path, values, config?, durationMs, seeds }) -> { path, values, rmse: { [id]: number[] } }
@@ -141,88 +142,142 @@ async function main() {
   }
 }
 
-// ---- Section 9: the A/B, replayed live ------------------------------------------------
-// Two recordings from data/recordings/, fetched relative to this page. Each is replayed three
-// times with the same rules scripts/replay.mjs --ab uses: the contract's gate first, then the rule.
-const RECORDINGS = [
-  { file: 'estimate-wander-s4.json', label: 'wander, seed 4', note: 'short streaks of GPU mistakes' },
-  { file: 'estimate-wander-s5.json', label: 'wander, seed 5', note: 'the runaway' },
-];
-const RULES = [
-  { key: 'old', label: 'First rule', patch: { estimators: { authorityRecover: 0 } } },
-  { key: 'new', label: 'New rule', patch: { estimators: { authorityRecover: 3 } } },
-  { key: 'off', label: 'No gate', patch: { estimators: { gateChi2: 0 } } },
-];
-// What node scripts/replay.mjs --ab printed for rewind & replay's RMSE (cm), to check against.
-const EXPECTED = {
-  'estimate-wander-s4.json': { old: 140.8, new: 11.2, off: 83.5 },
-  'estimate-wander-s5.json': { old: 187.2, new: 263.1, off: 124.9 },
+// ---- Sections 9 and 10: A/Bs, replayed live ----------------------------------------------
+// Recordings from data/recordings/ (and alts/), fetched relative to this page. Each one is
+// replayed once per rule with the same settings scripts/replay.mjs --ab uses: a pinned base
+// first, then the rule. The bases are pinned, not read from DEFAULTS, so a later change to
+// the defaults can't quietly change what these sections show.
+const errText = (err) => String(err?.message ?? err).replace(/</g, '&lt;');
+
+// Section 9: the persistence round. Pinned to that round's rules (no speed limit, no
+// runner-ups, no local check), which DEFAULTS has since moved past.
+const AB9 = {
+  ids: { status: 'replay-status', table: 'replay-table', summary: 'replay-summary' },
+  flag: 'replay',
+  dir: '../data/recordings/',
+  cmd: 'node scripts/replay.mjs data/recordings/*.json',
+  base: { estimators: { gateChi2: 9.21, maxSpeedMps: 0, associate: false, localCheck: null } },
+  recordings: [
+    { file: 'estimate-wander-s4.json', label: 'wander, seed 4', note: 'short streaks of GPU mistakes' },
+    { file: 'estimate-wander-s5.json', label: 'wander, seed 5', note: 'the runaway' },
+  ],
+  rules: [
+    { key: 'old', label: 'First rule', patch: { estimators: { authorityRecover: 0 } } },
+    { key: 'new', label: 'New rule', patch: { estimators: { authorityRecover: 3 } } },
+    { key: 'off', label: 'No gate', patch: { estimators: { gateChi2: 0 } } },
+  ],
+  // What node scripts/replay.mjs printed for rewind & replay's RMSE (cm), to check against.
+  expected: {
+    'estimate-wander-s4.json': { old: 140.8, new: 11.2, off: 83.5 },
+    'estimate-wander-s5.json': { old: 187.2, new: 263.1, off: 124.9 },
+  },
+  done: (ms, n, r) => `Replayed live in ${ms} ms: ${n} recordings × ${r} rules, error RMSE / largest error, after a 2 s warm-up. First rule: never gate the GPU. New rule: 3 in a row. Bold: the best rule for rewind & replay on each recording.`,
 };
 
-async function replayAB() {
-  const rStatus = document.getElementById('replay-status');
-  const rTable = document.getElementById('replay-table');
-  const rSummary = document.getElementById('replay-summary');
+// Section 10: the three fixes, on the newer recordings that carry the GPU's runner-ups.
+// Same rules as the persist / speed / both / check columns of scripts/replay.mjs --ab.
+const AB10 = {
+  ids: { status: 'fixes-status', table: 'fixes-table', summary: 'fixes-summary' },
+  flag: 'fixes',
+  dir: '../data/recordings/alts/',
+  cmd: 'node scripts/replay.mjs data/recordings/alts/*.json --ab',
+  base: { estimators: { gateChi2: 9.21, authorityRecover: 3, localCheck: null } },
+  recordings: [
+    { file: 'estimate-wander-s5.json', label: 'wander, seed 5', note: 'the runaway, recorded again' },
+    { file: 'estimate-wander-s3.json', label: 'wander, seed 3', note: 'each fix helps in turn' },
+    { file: 'estimate-wander-s2.json', label: 'wander, seed 2', note: 'only the local check helps' },
+  ],
+  rules: [
+    { key: 'persist', label: 'Persistence', patch: { estimators: { maxSpeedMps: 0, associate: false } } },
+    { key: 'speed', label: '+ speed limit', patch: { estimators: { maxSpeedMps: 6, associate: false } } },
+    { key: 'both', label: '+ runner-ups', patch: { estimators: { maxSpeedMps: 6, associate: true } } },
+    // The check as the contract ships it.
+    { key: 'check', label: '+ local check', patch: { estimators: { maxSpeedMps: 6, associate: true, localCheck: DEFAULTS.estimators.localCheck } } },
+  ],
+  expected: {
+    'estimate-wander-s5.json': { persist: 279.2, speed: 10.0, both: 10.3, check: 8.5 },
+    'estimate-wander-s3.json': { persist: 84.1, speed: 21.0, both: 20.9, check: 13.3 },
+    'estimate-wander-s2.json': { persist: 18.3, speed: 18.3, both: 18.3, check: 10.7 },
+  },
+  done: (ms, n, r) => `Replayed live in ${ms} ms: ${n} recordings × ${r} rules, error RMSE / largest error, after a 2 s warm-up. Each rule adds one fix to the row above it. Bold: the best rule for rewind & replay on each recording.`,
+};
+
+async function replayAB(ab, replay) {
+  const rStatus = document.getElementById(ab.ids.status);
+  const rTable = document.getElementById(ab.ids.table);
+  const rSummary = document.getElementById(ab.ids.summary);
   if (!rStatus || !rTable) return;
   const replayFail = (msg, err) => {
     if (err) console.error(err);
-    document.body.dataset.replay = 'failed';
-    rStatus.innerHTML = msg + ' The tables above came from <code>node scripts/replay.mjs data/recordings/*.json --ab</code> and don’t need this.';
+    document.body.dataset[ab.flag] = 'failed';
+    rStatus.innerHTML = `${msg} The tables above came from <code>${ab.cmd}</code> and don’t need this.`;
   };
-  let replay;
-  try {
-    replay = await import('../src/sim/replay.js');
-  } catch (err) {
-    replayFail('Couldn’t load <code>src/sim/replay.js</code>, so the live replay is off.', err);
+  if (!replay) {
+    replayFail('Couldn’t load <code>src/sim/replay.js</code>, so the live replay is off.');
     return;
   }
   const recs = [];
   try {
-    rStatus.textContent = `Downloading ${RECORDINGS.length} recordings…`;
-    for (const r of RECORDINGS) {
-      const res = await fetch(new URL(`../data/recordings/${r.file}`, import.meta.url));
+    rStatus.textContent = `Downloading ${ab.recordings.length} recordings…`;
+    for (const r of ab.recordings) {
+      const res = await fetch(new URL(`${ab.dir}${r.file}`, import.meta.url));
       if (!res.ok) throw new Error(`${r.file}: HTTP ${res.status}`);
       recs.push({ ...r, rec: await res.json() });
     }
   } catch (err) {
-    replayFail(`Couldn’t download the recordings (<code>data/recordings/</code>, next to this page): <code>${String(err?.message ?? err).replace(/</g, '&lt;')}</code>. They live in the project folder, so serve it with <code>npm start</code>.`, err);
+    replayFail(`Couldn’t download the recordings (<code>${ab.dir.slice(3)}</code>, next to this page): <code>${errText(err)}</code>. They live in the project folder, so serve it with <code>npm start</code>.`, err);
     return;
   }
   try {
-    rStatus.textContent = `Replaying ${recs.length} recordings × ${RULES.length} rules…`;
+    rStatus.textContent = `Replaying ${recs.length} recordings × ${ab.rules.length} rules…`;
     await yieldFrame();
     const t0 = performance.now();
-    const base = { estimators: { gateChi2: DEFAULTS.estimators.gateChi2 } };
     const rows = [];
     let matches = 0, checked = 0;
     for (const r of recs) {
-      for (const rule of RULES) {
-        const out = replay.replayRecording(r.rec, mergeConfig(base, rule.patch), { warmupMs: r.rec.meta?.warmupMs ?? 2000 });
+      for (const rule of ab.rules) {
+        const out = replay.replayRecording(r.rec, mergeConfig(ab.base, rule.patch), { warmupMs: r.rec.meta?.warmupMs ?? 2000 });
         const by = Object.fromEntries(out.map((o) => [o.id, o]));
         rows.push({ r, rule, rw: by.rewind, ka: by['kf-arrival'] });
-        const want = EXPECTED[r.file]?.[rule.key];
+        const want = ab.expected[r.file]?.[rule.key];
         if (want != null) { checked++; if (Math.abs(by.rewind.rmse * 100 - want) < 0.051) matches++; }
         await yieldFrame();
       }
     }
     const ms = Math.round(performance.now() - t0);
-    const cell = (o) => `${fmt(o.rmse * 100, 1)} cm / ${fmt(o.max, 1)} m`;
-    const bestOf = (r) => Math.min(...rows.filter((x) => x.r === r).map((x) => x.rw.rmse));
-    rTable.innerHTML = `<div class="tablewrap"><table>
-      <thead><tr><th>Rule</th><th class="num">Rewind &amp; replay</th><th class="num">Resets</th><th class="num">Filter on arrival</th><th class="num">Resets</th></tr></thead>
-      <tbody>${rows.map((x, i) => `${i % RULES.length === 0 ? `<tr><td colspan="5"><strong>${x.r.label}</strong> <span class="aside">· ${x.r.note}</span></td></tr>` : ''}
-        <tr${x.rw.rmse === bestOf(x.r) ? ' class="best"' : ''}>
-        <td>${x.rule.label}</td>
-        <td class="num">${cell(x.rw)}</td><td class="num">${x.rw.recoveries}</td>
-        <td class="num">${cell(x.ka)}</td><td class="num">${x.ka.recoveries}</td></tr>`).join('')}</tbody></table></div>`;
-    rStatus.textContent = `Replayed live in ${ms} ms: ${recs.length} recordings × ${RULES.length} rules, error RMSE / largest error, after a 2 s warm-up. First rule: never gate the GPU. New rule: 3 in a row. Bold: the best rule for rewind & replay on each recording.`;
+    rTable.innerHTML = abTable(rows, ab.rules.length);
+    rStatus.textContent = ab.done(ms, recs.length, ab.rules.length);
     rSummary.textContent = checked && matches === checked
-      ? `Rewind & replay’s ${checked} RMSE numbers match what node scripts/replay.mjs printed, to 0.1 cm: same recording, same code, same answer.`
-      : `Only ${matches} of ${checked} of rewind & replay’s RMSE numbers match what node scripts/replay.mjs printed. The code may have changed since the tables above were made.`;
-    document.body.dataset.replay = 'ok';
+      ? `Rewind & replay’s ${checked} RMSE numbers match what ${ab.cmd} printed, to 0.1 cm: same recording, same code, same answer.`
+      : `Only ${matches} of ${checked} of rewind & replay’s RMSE numbers match what ${ab.cmd} printed. The code may have changed since the tables above were made.`;
+    document.body.dataset[ab.flag] = 'ok';
   } catch (err) {
-    replayFail(`The recordings loaded but the replay threw: <code>${String(err?.message ?? err).replace(/</g, '&lt;')}</code>. Check the console.`, err);
+    replayFail(`The recordings loaded but the replay threw: <code>${errText(err)}</code>. Check the console.`, err);
   }
 }
 
-main().finally(replayAB);
+/** rows: [{ r, rule, rw, ka }] grouped by recording, `per` rules each. */
+function abTable(rows, per) {
+  const cell = (o) => `${fmt(o.rmse * 100, 1)} cm / ${fmt(o.max, 1)} m`;
+  const bestOf = (r) => Math.min(...rows.filter((x) => x.r === r).map((x) => x.rw.rmse));
+  return `<div class="tablewrap"><table>
+    <thead><tr><th>Rule</th><th class="num">Rewind &amp; replay</th><th class="num">Resets</th><th class="num">Filter on arrival</th><th class="num">Resets</th></tr></thead>
+    <tbody>${rows.map((x, i) => `${i % per === 0 ? `<tr><td colspan="5"><strong>${x.r.label}</strong> <span class="aside">· ${x.r.note}</span></td></tr>` : ''}
+      <tr${x.rw.rmse === bestOf(x.r) ? ' class="best"' : ''}>
+      <td>${x.rule.label}</td>
+      <td class="num">${cell(x.rw)}</td><td class="num">${x.rw.recoveries}</td>
+      <td class="num">${cell(x.ka)}</td><td class="num">${x.ka.recoveries}</td></tr>`).join('')}</tbody></table></div>`;
+}
+
+async function replayAll() {
+  let replay = null;
+  try {
+    replay = await import('../src/sim/replay.js');
+  } catch (err) {
+    console.error(err);
+  }
+  await replayAB(AB9, replay);
+  await replayAB(AB10, replay);
+}
+
+main().finally(replayAll);

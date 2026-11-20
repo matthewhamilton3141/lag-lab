@@ -4,7 +4,7 @@ import { createWorld } from '../src/sim/world.js';
 import { createRecorder } from '../src/sim/recording.js';
 import { replaySeries, replayRecording } from '../src/sim/replay.js';
 import { runBench } from '../src/sim/bench.js';
-import { ESTIMATOR_IDS } from '../src/contracts.js';
+import { ESTIMATOR_IDS, DEFAULTS } from '../src/contracts.js';
 
 // A sim-only world, recorded in-process. Returns the recording (after a JSON round
 // trip, like a file) and the world's own per-tick errors from a twin that had no
@@ -99,22 +99,36 @@ test('replay: the authority rule on a hand-made recording with one GPU false pos
   assert.equal(now.naive.max, old.naive.max, 'naive takes everything either way');
 });
 
-test('replay.mjs A/B: three rules on the same recordings, paired; median and worst', async () => {
-  const { runAB, medianWorst, VARIANTS } = await import('../scripts/replay.mjs');
+test('replay.mjs A/B: five rules on the same recordings, paired; median and worst', async () => {
+  const { runAB, medianWorst, pairedCount, VARIANTS } = await import('../scripts/replay.mjs');
   assert.deepEqual(medianWorst([3, 1, 2]), { median: 2, worst: 3 });
   assert.deepEqual(medianWorst([4, 1, 2, 3]), { median: 2.5, worst: 4 });
-  assert.deepEqual(VARIANTS.map((v) => v.key), ['old', 'new', 'off']);
-  // Recorded with the gate off: the A/B still switches it on for the old and new rules.
-  const recs = [1, 2].map((seed) => ({ name: `s${seed}`, rec: recordSim({ patch: { seed, estimators: { gateChi2: 0 } }, ms: 8000 }).recording }));
+  assert.deepEqual(VARIANTS.map((v) => v.key), ['persist', 'speed', 'assoc', 'both', 'check']);
+  assert.deepEqual(VARIANTS.map((v) => [v.patch.estimators.maxSpeedMps, v.patch.estimators.associate]), [[0, false], [6, false], [0, true], [6, true], [6, true]]);
+  // Only 'check' has the cross-check, pinned to the default settings.
+  assert.deepEqual(VARIANTS.map((v) => v.patch.estimators.localCheck ?? null), [null, null, null, null, DEFAULTS.estimators.localCheck]);
+  // Recorded with the gate off and the old never-gate rule: the A/B still runs every
+  // variant with gate 9.21 and authorityRecover 3.
+  const recs = [1, 2].map((seed) => ({ name: `s${seed}`, rec: recordSim({ patch: { seed, estimators: { gateChi2: 0, authorityRecover: 0 } }, ms: 8000 }).recording }));
   const res = runAB(recs);
   assert.equal(res.length, 2);
   for (const f of res) {
-    assert.equal(f.rows.off.rewind.gated, 0);
-    assert.ok(f.rows.new['kf-arrival'].gated > 0 && f.rows.old['kf-arrival'].gated > 0, 'the gate is on for old and new');
-    assert.equal(f.rows.off['kf-arrival'].gated, 0);
-    for (const id of ['naive', 'interp', 'extrap']) {
-      assert.equal(f.rows.old[id].rmse, f.rows.new[id].rmse, `${id} unaffected`);
-      assert.equal(f.rows.old[id].rmse, f.rows.off[id].rmse, `${id} unaffected`);
+    assert.equal(f.withAlts, 0, 'a sim recording has no alts');
+    for (const v of VARIANTS) assert.ok(f.rows[v.key]['kf-arrival'].gated > 0, `${v.key}: the gate is on`);
+    for (const id of ['naive', 'interp']) {
+      for (const v of VARIANTS) assert.equal(f.rows[v.key][id].rmse, f.rows.persist[id].rmse, `${id} unaffected by ${v.key}`);
     }
+    // No alts in the file: association can't change anything.
+    for (const id of ESTIMATOR_IDS) {
+      assert.equal(f.rows.assoc[id].rmse, f.rows.persist[id].rmse, `${id}: assoc = persist without alts`);
+      assert.equal(f.rows.both[id].rmse, f.rows.speed[id].rmse, `${id}: both = speed without alts`);
+      assert.equal(f.rows.both[id].associated, 0);
+    }
+    // The first four really run with the cross-check off (the default is on): on a
+    // recording, rows of 'both' are those of DEFAULTS with localCheck null.
+    const want = replayRecording(f.rec, { estimators: { gateChi2: 9.21, authorityRecover: 3, maxSpeedMps: 6, associate: true, localCheck: null } }, { warmupMs: 2000 });
+    for (const r of want) assert.equal(f.rows.both[r.id].rmse, r.rmse, `both = no cross-check (${r.id})`);
   }
+  const p = pairedCount(res, 'rewind', 'both', 'persist');
+  assert.equal(p.better + p.same + p.worse, 2);
 });

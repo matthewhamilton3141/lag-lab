@@ -4,7 +4,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { startMockRemote, decodeGrayPng, detectDarkestBall } from '../scripts/mock-remote.mjs';
-import { runSplitBrain } from '../scripts/split-brain.mjs';
+import { runSplitBrain, effectiveOf } from '../scripts/split-brain.mjs';
+import { createWorld } from '../src/sim/world.js';
+import { mergeConfig } from '../src/contracts.js';
 import { renderFrame } from '../src/live/scene.js';
 import { encodeGrayPng } from '../src/live/png.js';
 import { replayRecording } from '../src/sim/replay.js';
@@ -46,12 +48,22 @@ test('mock remote: protocol (health, CORS, echo, detection, stale skip)', async 
   }
 });
 
+test('split brain: effectiveOf reads what a --patch really set, not the flags', () => {
+  const flags = { seed: 3, target: { motion: 'loop' }, estimators: { gateChi2: 9.21 }, live: { url: 'http://a', localHint: 'estimate' }, sensors: { fast: { source: 'live' }, slow: { source: 'live' } } };
+  const patch = { seed: 4, estimators: { gateChi2: 0 }, live: { url: 'http://b', localHint: 'own' }, sensors: { fast: { source: 'sim' } } };
+  const c = createWorld(mergeConfig(flags, patch)).peek().config; // the same merge order as runSplitBrain
+  assert.deepEqual(effectiveOf(c), { seed: 4, motion: 'loop', gate: 0, hint: 'own', remoteOnly: true, url: 'http://b' });
+});
+
 test('driver end to end over HTTP: real async delay, rewind still beats filter-on-arrival', async () => {
   const mock = await startMockRemote({ port: 0, delayMs: 170, jitterMs: 50, inferMs: 15, seed: 3 });
   try {
     const url = `http://localhost:${mock.port}`;
     const [remoteOnly, both] = await Promise.all([
-      runSplitBrain({ url, seconds: 7, motion: 'wander', seed: 1, remoteOnly: true }),
+      // --patch overrides flags: a nearly-equal gate (so the scores below still hold) and a
+      // hint that a remote-only run never uses. The meta must say what ran, not the flags.
+      runSplitBrain({ url, seconds: 7, motion: 'wander', seed: 1, remoteOnly: true, record: true, gate: 9.21,
+        patch: { estimators: { gateChi2: 9.2 }, live: { localHint: 'own' } } }),
       runSplitBrain({ url, seconds: 7, motion: 'wander', seed: 2, remoteOnly: false, record: true, date: 'test' }),
     ]);
     for (const [name, run] of [['remote only', remoteOnly], ['both live', both]]) {
@@ -72,7 +84,10 @@ test('driver end to end over HTTP: real async delay, rewind still beats filter-o
     // The recording of the live run replays to the same scores (to within the 0.1 mm
     // rounding of the recording), with the settings it pinned.
     const rec = JSON.parse(JSON.stringify(both.recording));
-    assert.equal(remoteOnly.recording, null, 'no recording unless asked');
+    const m = remoteOnly.recording.meta;
+    assert.deepEqual([m.gate, m.hint, m.remoteOnly, m.seed, m.motion, m.url], [9.2, 'own', true, 1, 'wander', url], 'meta reports the patched values');
+    assert.equal(m.gate, m.configPatch.estimators.gateChi2);
+    assert.deepEqual(remoteOnly.effective, { seed: 1, motion: 'wander', gate: 9.2, hint: 'own', remoteOnly: true, url });
     assert.equal(rec.meta.date, 'test');
     assert.equal(rec.meta.configPatch.estimators.authorityRecover, 3);
     assert.equal(rec.truth.length, 700);

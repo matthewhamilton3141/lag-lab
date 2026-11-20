@@ -1,9 +1,15 @@
 // HTTP client for the remote detector (PROTOCOL in protocol.js). It posts frames,
 // keeps at most maxInFlight requests open (extra frames are dropped and counted),
-// turns the best detection into meters and keeps latency stats.
-// It never throws and its promises never reject: every failure is a counted result.
+// turns the best detection into meters (plus the runners-up, as `alts`) and keeps
+// latency stats. It never throws and its promises never reject: every failure is a
+// counted result.
 
 import { FRAME, PROTOCOL, LIVE_DEFAULTS } from './protocol.js';
+import { DEFAULTS } from '../contracts.js';
+
+// LIVE_DEFAULTS (protocol.js) predates alts, so altMinScore/maxAlts come from the
+// contract's DEFAULTS.live underneath it.
+const BASE = { ...LIVE_DEFAULTS, altMinScore: DEFAULTS.live.altMinScore, maxAlts: DEFAULTS.live.maxAlts };
 
 const WINDOW = 300; // samples kept for percentiles
 
@@ -21,8 +27,9 @@ export function createRemoteClient({
   nowMs = () => performance.now(),
   timeoutMs = 5000,
 } = {}) {
-  const cfg = () => ({ ...LIVE_DEFAULTS, ...(getConfig() ?? {}) });
+  const cfg = () => ({ ...BASE, ...(getConfig() ?? {}) });
   let sent = 0, received = 0, dropped = 0, skipped = 0, misses = 0, errors = 0, inFlight = 0;
+  let withAlts = 0; // answers whose best det came with at least one alt
   let model = null, lastError = null;
   const rtt = [], infer = [], queue = [], encode = [];
   let lastRtt = null, lastInfer = null, lastBytes = null;
@@ -40,10 +47,11 @@ export function createRemoteClient({
    * @param {{id:number, tCapture:number, png:Uint8Array|Promise<Uint8Array>|(() => Promise<Uint8Array>), width?:number}} frame
    *   png may be a function: it is only called (the frame only encoded) when a slot is free.
    *   width: pixel width of the PNG (default FRAME.width), used to convert pixels to meters.
-   * @returns {Promise<null | {id, tCapture, ok:boolean, det:Det|null, dets:Det[], skipped?:string,
+   * @returns {Promise<null | {id, tCapture, ok:boolean, det:Det|null, dets:Det[], alts:Alt[], skipped?:string,
    *   rttMs?:number, inferMs?:number|null, queueMs?:number|null, model?:string, error?:string}>}
    *   null when the frame was dropped because maxInFlight requests were already open.
    *   Det = { x, y, score, w, h, label } in meters.
+   *   alts: see pickAlts(); always [] when det is null (a miss sends nothing at all).
    */
   function send({ id, tCapture, png, width = FRAME.width }) {
     const c = cfg();
@@ -57,7 +65,7 @@ export function createRemoteClient({
   }
 
   async function run(c, id, tCapture, png, width) {
-    const base = { id, tCapture, ok: false, det: null, dets: [] };
+    const base = { id, tCapture, ok: false, det: null, dets: [], alts: [] };
     // One timeout/abort guard covers the encode AND the request. If either one hangs
     // (an encoder that never finishes, a server that never answers), the guard gives
     // up after timeoutMs, the result is a counted error, and send()'s finally frees
@@ -136,7 +144,9 @@ export function createRemoteClient({
       .sort((a, b) => b.score - a.score);
     const det = dets.length && dets[0].score >= c.minScore ? dets[0] : null;
     if (!det) misses++;
-    return { ...out, det, dets };
+    const alts = det ? pickAlts(dets, c) : [];
+    if (alts.length) withAlts++;
+    return { ...out, det, dets, alts };
   }
 
   /** GET /health. Never rejects. */
@@ -161,7 +171,7 @@ export function createRemoteClient({
 
   function stats() {
     return {
-      sent, received, dropped, skipped, misses, errors, inFlight,
+      sent, received, dropped, skipped, misses, errors, inFlight, withAlts,
       rttMs: { last: lastRtt, p50: pct(rtt, 0.5), p95: pct(rtt, 0.95), p25: pct(rtt, 0.25), p75: pct(rtt, 0.75) },
       inferMs: { last: lastInfer, p50: pct(infer, 0.5) },
       queueMs: { p50: pct(queue, 0.5) },
@@ -178,6 +188,33 @@ export function createRemoteClient({
   }
 
   return { send, health, stats, abortAll, get inFlight() { return inFlight; } };
+}
+
+/**
+ * The runners-up of one answer, for data association (estimators.associate in contracts.js).
+ *
+ * Why: the GPU's top pick is sometimes wrong for several frames in a row (a pale ball
+ * looks enough like "a black ball" to it), but the real ball is usually still in its
+ * list, just scored lower. Sending only the top pick throws that away. So the
+ * measurement also carries the other detections, and the filter can pick whichever
+ * one fits its prediction.
+ *
+ * Rule (DEFAULTS.live): every det after the best one whose score is >= altMinScore,
+ * best first, at most maxAlts, as { x, y, score } in meters. altMinScore is lower than
+ * minScore on purpose: a det too weak to trust on its own can still be the right
+ * answer when it lands exactly where the filter expects the ball.
+ * @param {{x:number, y:number, score:number}[]} dets  sorted best first, dets[0] is the primary
+ * @param {{altMinScore?:number, maxAlts?:number}} c
+ */
+export function pickAlts(dets, c) {
+  const minS = Number.isFinite(c.altMinScore) ? c.altMinScore : DEFAULTS.live.altMinScore;
+  const max = Number.isFinite(c.maxAlts) ? Math.max(0, Math.floor(c.maxAlts)) : DEFAULTS.live.maxAlts;
+  const out = [];
+  for (let i = 1; i < dets.length && out.length < max; i++) {
+    const d = dets[i];
+    if (d.score >= minS) out.push({ x: d.x, y: d.y, score: d.score });
+  }
+  return out;
 }
 
 /**

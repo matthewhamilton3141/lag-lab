@@ -7,7 +7,10 @@
 //     after tCapture + compute + sensors.fast.latencyMs (its "release time");
 //   slow (remote model): encodes the frame as PNG and posts it to the GPU box; the
 //     answer is injected whenever the fetch resolves (between ticks), stamped with
-//     the original capture time.
+//     the original capture time. The best detection is the measurement; the GPU's
+//     other detections ride along as Measurement.alts (live.altMinScore, live.maxAlts,
+//     picked in remoteClient.js) so the filters can pick the real ball when the GPU's
+//     top pick is a decoy. A miss (best det below minScore) sends nothing, alts included.
 // world.inject() delivers on the next step, so every estimator faces the real delay.
 // tick() never blocks and never throws.
 //
@@ -193,7 +196,9 @@ export function createLiveDriver({
         if (!r.det) return;
         const truth = truthHist.get(r.tCapture);
         if (truth) push(remoteErr, Math.hypot(r.det.x - truth.x, r.det.y - truth.y));
-        safeInject(ep, { sensor: 'slow', tCapture: r.tCapture, x: r.det.x, y: r.det.y, sigma: cfg.live.remoteSigmaM });
+        const m = { sensor: 'slow', tCapture: r.tCapture, x: r.det.x, y: r.det.y, sigma: cfg.live.remoteSigmaM };
+        if (r.alts?.length) m.alts = r.alts.map((a) => ({ x: a.x, y: a.y, score: a.score }));
+        safeInject(ep, m);
       }, () => { flying.delete(key); });
     }
   }
@@ -204,6 +209,7 @@ export function createLiveDriver({
       remote: {
         sent: r.sent, received: r.received, dropped: r.dropped, skipped: r.skipped, misses: r.misses,
         errors: r.errors, inFlight: r.inFlight,
+        withAlts: r.withAlts, // answers that came with at least one alt (runner-up detection)
         rttMs: r.rttMs, inferMs: r.inferMs, queueMs: r.queueMs,
         errM: errSummary(remoteErr),
         model: r.model, lastError: r.lastError,
