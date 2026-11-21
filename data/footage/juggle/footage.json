@@ -1,0 +1,14 @@
+{
+  "source": "source-1080.mp4",
+  "sourceUrl": "https://mixkit.co/free-stock-video/soccer-player-juggling-the-ball-with-great-skill-43490/",
+  "credit": "Footage: Mixkit (free licence)",
+  "query": "a soccer ball",
+  "noun": "ball",
+  "objectWidthM": 0.22,
+  "slowEvery": 2,
+  "ref": {
+    "minScore": 0.3,
+    "minSizePx": 28
+  },
+  "note": "Recorded while the detector still saw grayscale frames (before remote/server.py kept colour). Kept as the negative result: prediction loses on this motion."
+}

@@ -9,6 +9,7 @@ one frame at a time, the stale rule (judged on waitMs), and /health staying resp
 from __future__ import annotations
 
 import asyncio
+import io
 import threading
 import time
 
@@ -41,7 +42,7 @@ class FakeDetector:
             if self.delay:
                 time.sleep(self.delay)
             self.calls.append((gray.shape, gray.dtype, query))
-            h, w = gray.shape
+            h, w = gray.shape[:2]
             return [
                 {"cx": w / 2, "cy": h / 2, "w": 26.0, "h": 26.0, "score": 0.9, "label": query},
                 {"cx": 10.0, "cy": 10.0, "w": 20.0, "h": 20.0, "score": 0.2, "label": query},
@@ -105,16 +106,16 @@ def test_query_param_and_float_t(frame_png):
     assert det.calls[0][2] == "a red cube"
 
 
-def test_rgb_png_is_made_gray():
+def test_rgb_png_keeps_its_colour():
+    """Real footage arrives in colour and reaches the detector in colour (h, w, 3)."""
     from PIL import Image
-    import io
 
     buf = io.BytesIO()
     Image.new("RGB", (64, 48), (10, 200, 30)).save(buf, format="PNG")
     det = FakeDetector()
     with client(det) as c:
         r = post(c, buf.getvalue(), id=1, t=2)
-    assert r.status_code == 200 and det.calls[0][0] == (48, 64)
+    assert r.status_code == 200 and det.calls[0][0] == (48, 64, 3)
 
 
 @pytest.mark.parametrize("body", [b"", b"not a png at all", b"\x89PNG\r\n\x1a\n" + b"\0" * 40])
@@ -316,3 +317,21 @@ def test_health_stays_responsive_during_slow_decode(frame_png, monkeypatch):
     h, answered_mid_decode, r = asyncio.run(go())
     assert h.status_code == 200 and r.status_code == 200
     assert answered_mid_decode, "/health had to wait for the PNG decode to finish"
+
+
+def test_decode_keeps_colour_and_leaves_gray_alone():
+    """Scene frames are grayscale and stay (h, w); colour footage stays (h, w, 3) RGB."""
+    from PIL import Image
+
+    def png(im):
+        buf = io.BytesIO()
+        im.save(buf, format="PNG")
+        return buf.getvalue()
+
+    gray = server.decode_png(png(Image.new("L", (64, 36), 200)))
+    assert gray.shape == (36, 64) and gray.dtype == np.uint8
+    rgb = server.decode_png(png(Image.new("RGB", (64, 36), (200, 10, 20))))
+    assert rgb.shape == (36, 64, 3) and rgb.dtype == np.uint8
+    assert tuple(rgb[0, 0]) == (200, 10, 20)
+    pal = server.decode_png(png(Image.new("RGB", (64, 36), (200, 10, 20)).convert("P")))
+    assert pal.shape == (36, 64, 3)

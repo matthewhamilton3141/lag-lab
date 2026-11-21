@@ -37,3 +37,21 @@ test/                   node:test suites
 ```
 
 The headless UI check is at `/?smoke`, which sets `body[data-smoke]` to `pass` or `fail:<reason>`.
+
+## Real footage
+
+`scripts/footage.mjs` turns a video of one moving object into a recording, with the real GPU detector as the late camera (the detector must be reachable, see `remote/README.md`):
+
+```sh
+node scripts/footage.mjs all drift        # extract frames, reference track, one real-time run
+node scripts/make-clip.mjs real-drift     # split-screen clip -> media/real-drift.mp4
+```
+
+Each footage has a folder in `data/footage/<name>/` with a `footage.json` (video file, what to ask the detector for, the object's real size). The video and its frames are not in git; `footage.json` has the source link.
+
+Two things to know:
+
+- There is no measured truth. The reference track is the same detector run offline on every frame and joined into one track, checked by eye (`ref-sheet.jpg`).
+- Prediction only helps when motion is smooth over the delay. On `drift` (an RC car in smooth arcs) rewind & replay has a median error of 6 cm against 41 cm for "newest answer". On `juggle` (a ball kicked every half second) it is worse: 35 cm against 17 cm.
+
+Other clips: `node scripts/make-clip.mjs` renders the before/after clips of the simulated scene (`node scripts/sim-recordings.mjs` first, for the two simulated ones). `docs/prior-art.md` is a sourced brief on what these techniques are called in tracking, robotics and games.

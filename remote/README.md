@@ -9,7 +9,7 @@ The protocol is fixed in `src/live/protocol.js` (`PROTOCOL`, `FRAME`, `SCENE`):
 
 ```
 GET  /health  -> { ok, model, device, dtype, query }
-POST /detect?id=<int>&t=<int>[&q=<text>]   body: grayscale PNG, Content-Type: image/png
+POST /detect?id=<int>&t=<int>[&q=<text>]   body: PNG (grayscale scene frame, or colour footage), Content-Type: image/png
      -> { id, t, model, inferMs, queueMs, waitMs, dets: [{ cx, cy, w, h, score, label }] }   best first, pixels
      -> { id, t, skipped: 'stale', dets: [], queueMs, waitMs }    waitMs > 1000 ms
 ```

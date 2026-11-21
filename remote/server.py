@@ -3,7 +3,7 @@
 Implements PROTOCOL from src/live/protocol.js:
 
   GET  /health  -> { ok, model, device, dtype, query }
-  POST /detect?id=<int>&t=<int>[&q=<text>]   body: grayscale PNG
+  POST /detect?id=<int>&t=<int>[&q=<text>]   body: PNG (grayscale scene frame, or colour footage)
        Content-Type: image/png (or application/octet-stream), else 415
        -> { id, t, model, inferMs, queueMs, waitMs, dets: [{cx, cy, w, h, score, label}] }   best first
        -> { id, t, skipped: 'stale', dets: [], queueMs, waitMs }   if waitMs passed staleMs
@@ -123,7 +123,12 @@ def _number(name: str, raw: str | None):
 
 
 def decode_png(body: bytes) -> np.ndarray:
-    """Body -> uint8 (h, w) grayscale. Any PIL-readable image is accepted and made gray."""
+    """Body -> uint8 image. Any PIL-readable image is accepted.
+
+    A grayscale image (the simulated scene) comes out as (h, w), exactly as before. A
+    colour image (real footage, scripts/footage.mjs) keeps its colour: (h, w, 3) RGB,
+    so a query like "a red car" can mean something.
+    """
     from PIL import Image
 
     if not body:
@@ -132,7 +137,8 @@ def decode_png(body: bytes) -> np.ndarray:
         with Image.open(io.BytesIO(body)) as im:
             if im.width * im.height > MAX_PIXELS:
                 raise BadRequest(f"image too large: {im.width}x{im.height}")
-            gray = np.asarray(im.convert("L"))
+            colour = im.mode not in ("1", "L", "LA", "I", "I;16", "F")
+            gray = np.asarray(im.convert("RGB" if colour else "L"))
     except BadRequest:
         raise
     except Exception as ex:

@@ -1,0 +1,13 @@
+{
+  "source": "source-720.mp4",
+  "sourceUrl": "https://mixkit.co/free-stock-video/red-toy-car-spinning-around-a-race-track-45166/",
+  "credit": "Footage: Mixkit (free licence)",
+  "query": "a dark red car",
+  "noun": "car",
+  "objectWidthM": 0.45,
+  "slowEvery": 2,
+  "to": 4.6,
+  "ref": {
+    "missCost": 1
+  }
+}

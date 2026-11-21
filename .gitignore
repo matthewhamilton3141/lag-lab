@@ -1,2 +1,7 @@
 node_modules/
 .DS_Store
+data/footage/*/source*
+data/footage/*/det/
+data/footage/*/view/
+data/footage/*/ref-sheet.jpg
+data/recordings/sim/
