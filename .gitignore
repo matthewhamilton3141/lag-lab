@@ -5,3 +5,6 @@ data/footage/*/det/
 data/footage/*/view/
 data/footage/*/ref-sheet.jpg
 data/recordings/sim/
+media/*
+!media/real-drift.mp4
+!media/real-drift.gif

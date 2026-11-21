@@ -1,5 +1,9 @@
 # Lag Lab
 
+[![Split screen on real footage: without the technique the robot's estimate trails the RC car and jumps to a parked one; with it the estimate stays on the car](media/real-drift.gif)](media/real-drift.mp4)
+
+*Real footage, real GPU detector answering about 240 ms late, half speed. Left: the newest answer, used as if it were now. Right: rewind & replay. The yellow brackets are where the robot believes the car is. [Full-quality video](media/real-drift.mp4). Footage: Mixkit (free licence).*
+
 Game netcode ideas applied to a robot. A robot chases a moving target using two late, noisy cameras:
 
 - a **local model**: fast (about 40 ms) but noisy
