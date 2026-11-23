@@ -158,14 +158,15 @@ test('regression: maxSpeedMps 0 + associate false reproduce the old numbers exac
   // The old filters never looked at alts, so these are also "alts are ignored when off".
   for (const seed of [7, 8]) {
     const ms = byArrival(gpuStream(seed));
-    const est = Object.fromEntries(ESTIMATOR_IDS.map((id) => [id, createEstimator(id, OLD)]));
-    const sum = Object.fromEntries(ESTIMATOR_IDS.map((id) => [id, 0]));
-    for (const m of ms) for (const id of ESTIMATOR_IDS) {
+    const ids = Object.keys(GOLDEN.stream[seed]); // the estimators the golden numbers cover
+    const est = Object.fromEntries(ids.map((id) => [id, createEstimator(id, OLD)]));
+    const sum = Object.fromEntries(ids.map((id) => [id, 0]));
+    for (const m of ms) for (const id of ids) {
       est[id].onMeasurement(m, m.tArrive);
       const e = est[id].estimate(m.tArrive), tr = pathAt(m.tArrive);
       sum[id] += Math.hypot(e.x - tr.x, e.y - tr.y);
     }
-    for (const id of Object.keys(GOLDEN.stream[seed])) { // the estimators the golden numbers cover
+    for (const id of ids) {
       const st = est[id].stats();
       assert.deepEqual(row(sum[id], est[id].estimate(21000), st), GOLDEN.stream[seed][id], `seed ${seed} ${id}`);
       assert.equal(st.implausible + st.associated, 0, `${id}: new counters stay 0 when off`);

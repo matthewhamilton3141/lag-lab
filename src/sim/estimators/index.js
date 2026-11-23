@@ -4,6 +4,7 @@ import { createExtrap } from './extrap.js';
 import { createKfArrival } from './kfArrival.js';
 import { createRewind } from './rewind.js';
 import { createAdaptive } from './adaptive.js';
+import { createDelayed } from './delayed.js';
 import { DEFAULTS, mergeConfig } from '../../contracts.js';
 
 const FACTORIES = {
@@ -13,6 +14,7 @@ const FACTORIES = {
   'kf-arrival': createKfArrival,
   rewind: createRewind,
   adaptive: createAdaptive,
+  delayed: createDelayed,
 };
 
 /**

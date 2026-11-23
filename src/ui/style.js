@@ -7,6 +7,7 @@ export const DASH = {
   extrap: [4, 3],
   'kf-arrival': [10, 3, 2, 3],
   rewind: [16, 4],
+  delayed: [16, 4, 6, 4],
   adaptive: [16, 4, 2, 4],
 };
 

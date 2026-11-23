@@ -19,7 +19,8 @@ const PX = FRAME.pxPerM;
 // ------------------------------------------------------------------ world.inject
 
 test('inject: id now, delivered on the next step with tArrive = that t, shows in recent', () => {
-  const w = createWorld({ sensors: { fast: { source: 'live' }, slow: { source: 'live' } } });
+  // delayHorizonMs 0: 'delayed' would otherwise (by design) wait 300 ms before using a reading.
+  const w = createWorld({ sensors: { fast: { source: 'live' }, slow: { source: 'live' } }, estimators: { delayHorizonMs: 0 } });
   w.advance(1000);
   assert.equal(w.view().recent.length, 0, 'live sensors capture nothing by themselves');
   for (const id of ESTIMATOR_IDS) assert.equal(w.view().est[id], null);

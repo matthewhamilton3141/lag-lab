@@ -11,7 +11,7 @@ const PERFECT = {
     fast: { rateHz: 100, latencyMs: 0, jitterMs: 0, noiseM: 0, dropRate: 0 },
     slow: { rateHz: 100, latencyMs: 0, jitterMs: 0, noiseM: 0, dropRate: 0 },
   },
-  estimators: { interpDelayMs: 0 },
+  estimators: { interpDelayMs: 0, delayHorizonMs: 0 }, // no deliberate delays either
 };
 
 test('every estimator tracks within 2 cm with perfect, instant sensors', () => {
@@ -33,7 +33,7 @@ test('every estimator tracks within 2 cm with perfect, instant sensors', () => {
 
 test('estimators return null before any data and after reset', () => {
   for (const id of ESTIMATOR_IDS) {
-    const e = createEstimator(id);
+    const e = createEstimator(id, { estimators: { delayHorizonMs: 0 } }); // 'delayed' answers at once
     assert.equal(e.estimate(100), null, id);
     e.onMeasurement({ id: 1, sensor: 'fast', tCapture: 0, tArrive: 10, x: 1, y: 2, sigma: 0.1 }, 10);
     const est = e.estimate(10);

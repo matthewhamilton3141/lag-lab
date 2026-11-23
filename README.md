@@ -9,7 +9,7 @@ Game netcode ideas applied to a robot. A robot chases a moving target using two 
 - a **local model**: fast (about 40 ms) but noisy
 - a **remote model**: slow (about 220 ms with jitter) but accurate
 
-Six strategies run side by side on the exact same measurement stream. Each one drives its own robot:
+Seven strategies run side by side on the exact same measurement stream. Each one drives its own robot:
 
 | Strategy | Game twin |
 |---|---|
@@ -18,6 +18,7 @@ Six strategies run side by side on the exact same measurement stream. Each one d
 | Dead reckoning | dead reckoning |
 | Filter on arrival | none (a common bug) |
 | Rewind & replay | server reconciliation + lag compensation |
+| Delayed horizon | delay-based netcode (PX4 drones, see below) |
 | Adaptive predict | none (see below) |
 
 ## Run
@@ -35,7 +36,7 @@ There are no dependencies. Node 20 or newer is enough.
 ```
 src/contracts.js        shared config, estimator list, WorldView shape (the contract)
 src/sim/                deterministic sim: rng, target, sensors, robot, world, bench
-src/sim/estimators/     the six strategies + a shared constant-velocity Kalman filter
+src/sim/estimators/     the seven strategies + a shared constant-velocity Kalman filter
 src/ui/                 canvas playground + error chart
 reading.html            the long-form explainer
 test/                   node:test suites
@@ -72,5 +73,20 @@ Same filter as rewind & replay (same gate, recovery, speed limit, association, c
 | sim bench rmse, wander / loop / zigzag | 48.5 / 49.1 / 48.1 cm | 25.4 / 24.4 / 27.5 cm | 24.6 / 23.7 / 26.6 cm |
 
 The gain goes to about 0-0.4 on `juggle` and stays near 1 on smooth motion. Costs: on `juggle` it is still about 1.5 cm behind newest arrival (the learned gain trails each kick), and on the sim's `loop` the robot's chase is a little worse (47.7 vs 40.8 cm), because the estimate's velocity is scaled by the same gain. Textbook relatives: adaptive Kalman filtering and IMM (switching between motion models). The difference here is that the test is tied to the delay the robot actually has right now.
+
+## Delayed horizon: is replay even the right core?
+
+PX4 drones avoid replay: the filter runs a fixed `delayHorizonMs` (default 300) behind now, so every reading has arrived before it is fused, always in capture order, each exactly once. Then a prediction carries it forward to now. Readings older than one already fused are dropped. Given only the readings captured before now minus the horizon, it gives exactly rewind's estimate (`test/delayed.test.js`), so the two differ only in timing. On our data it never wins:
+
+| Horizon | `drift` median | `juggle` median | sim wander rmse | sim zigzag rmse |
+|---|---|---|---|---|
+| rewind & replay | 8.9 cm | 34.1 cm | 25.4 cm | 27.5 cm |
+| 0 ms (in order, drop the rest) | | | 28.3 cm | 29.9 cm |
+| 100 ms | 8.9 cm | 34.1 cm | 33.1 cm | 36.1 cm |
+| 200 ms | 11.1 cm | 38.8 cm | 39.3 cm | 46.7 cm |
+| 300 ms | 15.5 cm | 42.9 cm | 45.4 cm | 57.8 cm |
+| 400 ms | 17.2 cm | 46.3 cm | 58.3 cm | 75.5 cm |
+
+A short horizon drops the GPU's late answers; a long one makes the fast local camera's fresh readings wait. PX4 gets away with it because its "carry forward to now" step integrates the drone's own IMU in real time; a target we only see through late cameras has no such sensor. What it saves is compute, and here there is little to save: rewind does 1.0 to 3.2 filter updates per reading and under 0.5 ms of CPU per second of data. Replay gets expensive with a big state (SLAM, many sensors, a 1 kHz IMU), which is where the delayed horizon earns its place.
 
 Other clips: `node scripts/make-clip.mjs` renders the before/after clips of the simulated scene (`node scripts/sim-recordings.mjs` first, for the two simulated ones). `docs/prior-art.md` is a sourced brief on what these techniques are called in tracking, robotics and games.

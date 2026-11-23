@@ -39,6 +39,7 @@ export const DEFAULTS = {
     interpDelayMs: 300,   // 'interp' renders the target this far in the past
     accelNoise: 4,        // Kalman process noise (m/s^2 spectral density) for both filters
     historyMs: 1500,      // 'rewind' keeps this much history; measurements captured earlier are dropped
+    delayHorizonMs: 300,  // 'delayed' fuses readings this far behind now (PX4's delayed horizon); later ones are dropped
     // Outlier gating for the two Kalman filters (kf-arrival, rewind). A measurement whose
     // squared Mahalanobis innovation d2 = v' S^-1 v exceeds gateChi2 is rejected (counted
     // in stats.gated). 9.21 = chi-square 99% for 2 dof. 0 turns gating off.
@@ -173,6 +174,7 @@ export const ESTIMATORS = [
   { id: 'extrap',     label: 'Dead reckoning',   game: 'dead reckoning',         summary: 'Take the newest capture and push it forward at its estimated velocity.' },
   { id: 'kf-arrival', label: 'Filter on arrival', game: 'none (common bug)',     summary: 'A Kalman filter that applies each measurement when it arrives, ignoring when it was taken.' },
   { id: 'rewind',     label: 'Rewind & replay',  game: 'reconciliation + lag compensation', summary: 'Rewind the filter to the capture time, apply the measurement there, replay everything after, predict to now.' },
+  { id: 'delayed',    label: 'Delayed horizon',  game: 'delay-based netcode',    summary: 'Run the filter a fixed time in the past so readings arrive in order, then predict up to now. Too-late readings are dropped.' },
   { id: 'adaptive',   label: 'Adaptive predict', game: 'none',                   summary: 'Rewind & replay, but predict ahead only as far as recent readings show prediction across this delay has paid off.' },
 ];
 
