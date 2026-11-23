@@ -122,6 +122,14 @@ export function createRewind(getConfig) {
     },
     /** For tests/debugging: how many measurements are in the history right now. */
     historySize: () => entries.length,
+    /**
+     * Read-only view of the history, oldest capture first: [{ m, snap, gated, recovered }].
+     * snap is the filter right after m was applied. Used by 'adaptive' to score, in
+     * hindsight, how well predicting ahead would have worked. Do not change what it returns.
+     */
+    history: () => entries,
+    /** The current filter (after the newest capture). Read-only, like history(). */
+    filter: () => cur,
   };
 }
 

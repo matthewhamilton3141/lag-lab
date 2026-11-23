@@ -12,7 +12,10 @@ test('at defaults over 5 seeds, rewind beats filter-on-arrival and newest-arriva
   const r = byId(runBench());
   assert.ok(r.rewind.rmse < 0.75 * r['kf-arrival'].rmse, `${r.rewind.rmse} vs kf-arrival ${r['kf-arrival'].rmse}`);
   assert.ok(r.rewind.rmse < 0.75 * r.naive.rmse, `${r.rewind.rmse} vs naive ${r.naive.rmse}`);
-  for (const id of ESTIMATOR_IDS) if (id !== 'rewind') assert.ok(r.rewind.rmse < r[id].rmse, `rewind vs ${id}`);
+  // Rewind beats the classic ladder. 'adaptive' is rewind plus a learned prediction gain:
+  // on smooth motion it should match rewind, never fall behind it.
+  for (const id of ESTIMATOR_IDS) if (id !== 'rewind' && id !== 'adaptive') assert.ok(r.rewind.rmse < r[id].rmse, `rewind vs ${id}`);
+  assert.ok(r.adaptive.rmse <= r.rewind.rmse * 1.02, `adaptive ${r.adaptive.rmse} vs rewind ${r.rewind.rmse}`);
 });
 
 test('rewind wins on every single seed, not just on average', () => {

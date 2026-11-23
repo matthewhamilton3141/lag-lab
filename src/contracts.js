@@ -173,6 +173,7 @@ export const ESTIMATORS = [
   { id: 'extrap',     label: 'Dead reckoning',   game: 'dead reckoning',         summary: 'Take the newest capture and push it forward at its estimated velocity.' },
   { id: 'kf-arrival', label: 'Filter on arrival', game: 'none (common bug)',     summary: 'A Kalman filter that applies each measurement when it arrives, ignoring when it was taken.' },
   { id: 'rewind',     label: 'Rewind & replay',  game: 'reconciliation + lag compensation', summary: 'Rewind the filter to the capture time, apply the measurement there, replay everything after, predict to now.' },
+  { id: 'adaptive',   label: 'Adaptive predict', game: 'none',                   summary: 'Rewind & replay, but predict ahead only as far as recent readings show prediction across this delay has paid off.' },
 ];
 
 export const ESTIMATOR_IDS = ESTIMATORS.map((e) => e.id);

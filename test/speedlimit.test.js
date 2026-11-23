@@ -145,7 +145,8 @@ test('regression: maxSpeedMps 0 + associate false reproduce the old numbers exac
       for (const id of ESTIMATOR_IDS) if (s.err[id] != null) sum[id] += s.err[id];
     }
     const v = w.view();
-    for (const id of ESTIMATOR_IDS) {
+    // Only the estimators that existed when the golden numbers were recorded.
+    for (const id of Object.keys(GOLDEN.world[`${seed}-${motion}`])) {
       assert.deepEqual(row(sum[id], v.est[id], v.stats[id]), GOLDEN.world[`${seed}-${motion}`][id], `${seed}-${motion} ${id}`);
       assert.equal(v.stats[id].implausible, 0, `${id}: nothing implausible with the limit off`);
       assert.equal(v.stats[id].associated, 0, `${id}: nothing associated with association off`);
@@ -164,7 +165,7 @@ test('regression: maxSpeedMps 0 + associate false reproduce the old numbers exac
       const e = est[id].estimate(m.tArrive), tr = pathAt(m.tArrive);
       sum[id] += Math.hypot(e.x - tr.x, e.y - tr.y);
     }
-    for (const id of ESTIMATOR_IDS) {
+    for (const id of Object.keys(GOLDEN.stream[seed])) { // the estimators the golden numbers cover
       const st = est[id].stats();
       assert.deepEqual(row(sum[id], est[id].estimate(21000), st), GOLDEN.stream[seed][id], `seed ${seed} ${id}`);
       assert.equal(st.implausible + st.associated, 0, `${id}: new counters stay 0 when off`);

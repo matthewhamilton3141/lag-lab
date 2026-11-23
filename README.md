@@ -9,7 +9,7 @@ Game netcode ideas applied to a robot. A robot chases a moving target using two 
 - a **local model**: fast (about 40 ms) but noisy
 - a **remote model**: slow (about 220 ms with jitter) but accurate
 
-Five strategies run side by side on the exact same measurement stream. Each one drives its own robot:
+Six strategies run side by side on the exact same measurement stream. Each one drives its own robot:
 
 | Strategy | Game twin |
 |---|---|
@@ -18,6 +18,7 @@ Five strategies run side by side on the exact same measurement stream. Each one 
 | Dead reckoning | dead reckoning |
 | Filter on arrival | none (a common bug) |
 | Rewind & replay | server reconciliation + lag compensation |
+| Adaptive predict | none (see below) |
 
 ## Run
 
@@ -34,7 +35,7 @@ There are no dependencies. Node 20 or newer is enough.
 ```
 src/contracts.js        shared config, estimator list, WorldView shape (the contract)
 src/sim/                deterministic sim: rng, target, sensors, robot, world, bench
-src/sim/estimators/     the five strategies + a shared constant-velocity Kalman filter
+src/sim/estimators/     the six strategies + a shared constant-velocity Kalman filter
 src/ui/                 canvas playground + error chart
 reading.html            the long-form explainer
 test/                   node:test suites
@@ -56,6 +57,20 @@ Each footage has a folder in `data/footage/<name>/` with a `footage.json` (video
 Two things to know:
 
 - There is no measured truth. The reference track is the same detector run offline on every frame and joined into one track, checked by eye (`ref-sheet.jpg`).
-- Prediction only helps when motion is smooth over the delay. On `drift` (an RC car in smooth arcs) rewind & replay has a median error of 6 cm against 41 cm for "newest answer". On `juggle` (a ball kicked every half second) it is worse: 35 cm against 17 cm.
+- Prediction only helps when motion is smooth over the delay. On `drift` (an RC car in smooth arcs) rewind & replay has a median error of 8.9 cm against 38.9 cm for "newest answer". On `juggle` (a ball kicked every half second) it is worse: 34.1 cm against 18.2 cm. (Median of each run's median error over the 5 live runs, frames the reference never saw left out; `test/adaptive.test.js` recomputes it.)
+
+## Adaptive predict: knowing when not to predict
+
+Same filter as rewind & replay (same gate, recovery, speed limit, association, cross-check). Only the last step changes: instead of pushing the newest state forward to now at full velocity, it pushes it forward by a gain `g` between 0 and 1. `g` is learned in hindsight from the history rewind already keeps: for each recent reading, "had we predicted across this same delay from the filter as it was back then, would it have landed closer than holding still?" The least-squares answer is the gain. Readings the gate rejected, and comparisons across a recovery, are left out. Each one is weighted by how sure the filter was, so a filter that has only just started doesn't count as evidence of unpredictable motion.
+
+| Data | Newest arrival | Rewind & replay | Adaptive predict |
+|---|---|---|---|
+| `drift` footage, median error | 38.9 cm | 8.9 cm | 9.1 cm |
+| `juggle` footage, median error | 18.2 cm | 34.1 cm | 19.6 cm |
+| `juggle` footage, chase rmse (median run) | | 47.6 cm | 32.5 cm |
+| 30 live ball recordings, rmse (median file) | 44.2 cm | 15.5 cm | 15.4 cm, no file worse by > 0.2 cm |
+| sim bench rmse, wander / loop / zigzag | 48.5 / 49.1 / 48.1 cm | 25.4 / 24.4 / 27.5 cm | 24.6 / 23.7 / 26.6 cm |
+
+The gain goes to about 0-0.4 on `juggle` and stays near 1 on smooth motion. Costs: on `juggle` it is still about 1.5 cm behind newest arrival (the learned gain trails each kick), and on the sim's `loop` the robot's chase is a little worse (47.7 vs 40.8 cm), because the estimate's velocity is scaled by the same gain. Textbook relatives: adaptive Kalman filtering and IMM (switching between motion models). The difference here is that the test is tied to the delay the robot actually has right now.
 
 Other clips: `node scripts/make-clip.mjs` renders the before/after clips of the simulated scene (`node scripts/sim-recordings.mjs` first, for the two simulated ones). `docs/prior-art.md` is a sourced brief on what these techniques are called in tracking, robotics and games.

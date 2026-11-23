@@ -189,7 +189,7 @@ test('regression: localCheck null reproduces the numbers from before it existed 
       for (const id of ESTIMATOR_IDS) if (s.err[id] != null) sum[id] += s.err[id];
     }
     const v = w.view();
-    for (const id of ESTIMATOR_IDS) {
+    for (const id of Object.keys(GOLDEN.world[key])) { // the estimators the golden numbers cover
       const e = v.est[id], st = v.stats[id];
       assert.deepEqual([sum[id], e.x, e.y, e.vx, e.vy, e.sigma, st.rewinds, st.replayed, st.dropped, st.gated, st.recoveries, st.implausible, st.associated], GOLDEN.world[key][id], `${key} ${id}`);
     }
