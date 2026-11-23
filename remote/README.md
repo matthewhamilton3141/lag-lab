@@ -90,7 +90,7 @@ Settings (env vars, passed through by `run.sh`):
 
 | var | default | |
 |---|---|---|
-| `MODEL` | `IDEA-Research/grounding-dino-tiny` | or `google/owlv2-base-patch16-ensemble` |
+| `MODEL` | `IDEA-Research/grounding-dino-tiny` | or `google/owlv2-base-patch16-ensemble`, or `Qwen/Qwen2.5-VL-3B-Instruct` (a VLM: ~1.2 s per frame on the A10, scores are rank-based) |
 | `DTYPE` | `fp16` | `fp16` (autocast), `tf32`, `fp32` |
 | `SIZE` | `384` | Grounding DINO short-edge resize; 384 is the frame's own height |
 | `THRESHOLD` | `0.05` | lowest score returned |

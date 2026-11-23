@@ -182,10 +182,94 @@ class Owlv2(_HFDetector):
         return scores, boxes
 
 
+QWENVL = "Qwen/Qwen2.5-VL-3B-Instruct"
+
+
+class QwenVL:
+    """A vision-language model as the late sensor: Qwen2.5-VL answers in text.
+
+    It is asked to locate the query and writes JSON boxes, token by token, so its latency
+    is several times Grounding DINO's and varies with how much it writes. It gives no
+    confidence, so the first box it names scores 1.0, the next ones 0.9, 0.8, ... (the
+    robot side's minScore and alts still work). Its boxes are absolute pixels in the image
+    the processor resized to (sides rounded to multiples of 28), scaled back here.
+    dtype: fp16 / tf32 / fp32 map to bfloat16 / float32 / float32 weights.
+    """
+
+    PROMPT = "Locate {q} in the image and output its bbox coordinates in JSON format."
+
+    def __init__(self, model_id: str, dtype: str = "fp16", device: str | None = None, max_new_tokens: int = 96):
+        import torch
+        from transformers import AutoProcessor, Qwen2_5_VLForConditionalGeneration
+
+        self.torch = torch
+        self.name = model_id
+        self.dtype = dtype
+        self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
+        wdtype = torch.bfloat16 if dtype == "fp16" and self.device.startswith("cuda") else torch.float32
+        self.processor = AutoProcessor.from_pretrained(model_id)
+        self.model = Qwen2_5_VLForConditionalGeneration.from_pretrained(
+            model_id, torch_dtype=wdtype, attn_implementation="sdpa").to(self.device).eval()
+        self.max_new_tokens = max_new_tokens
+        self.timing: dict[str, float] = {}
+
+    def detect(self, gray: np.ndarray, query: str, threshold: float = 0.05, top_k: int = 10) -> list[dict]:
+        import json
+        import re
+
+        torch = self.torch
+        h, w = gray.shape[:2]
+        t0 = time.perf_counter()
+        msgs = [{"role": "user", "content": [{"type": "image"}, {"type": "text", "text": self.PROMPT.format(q=query)}]}]
+        text = self.processor.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True)
+        inputs = self.processor(text=[text], images=[_to_rgb_pil(gray)], return_tensors="pt").to(self.device)
+        _, gh, gw = inputs["image_grid_thw"][0].tolist()
+        rh, rw = gh * 14, gw * 14  # the size the model saw
+        if self.device.startswith("cuda"):
+            torch.cuda.synchronize()
+        t1 = time.perf_counter()
+        with torch.inference_mode():
+            out = self.model.generate(**inputs, max_new_tokens=self.max_new_tokens, do_sample=False)
+        if self.device.startswith("cuda"):
+            torch.cuda.synchronize()
+        t2 = time.perf_counter()
+        new = out[0, inputs["input_ids"].shape[1]:]
+        answer = self.processor.decode(new, skip_special_tokens=True)
+        boxes = []
+        try:
+            m = re.search(r"\[.*\]", answer, re.S)
+            for item in json.loads(m.group(0)) if m else []:
+                b = item.get("bbox_2d") if isinstance(item, dict) else None
+                if isinstance(b, list) and len(b) == 4:
+                    boxes.append([float(v) for v in b])
+        except (ValueError, TypeError):
+            # Truncated or malformed JSON: take whatever complete 4-number boxes are there.
+            for nums in re.findall(r"\[\s*(-?[\d.]+)\s*,\s*(-?[\d.]+)\s*,\s*(-?[\d.]+)\s*,\s*(-?[\d.]+)\s*\]", answer):
+                boxes.append([float(v) for v in nums])
+        sx, sy = w / rw, h / rh
+        dets = []
+        for i, (x0, y0, x1, y1) in enumerate(boxes[:top_k]):
+            x0, x1 = max(0.0, min(x0, x1) * sx), min(float(w), max(x0, x1) * sx)
+            y0, y1 = max(0.0, min(y0, y1) * sy), min(float(h), max(y0, y1) * sy)
+            if x1 <= x0 or y1 <= y0:
+                continue
+            score = round(max(0.1, 1.0 - 0.1 * i), 4)
+            if score < threshold:
+                continue
+            dets.append({"cx": round((x0 + x1) / 2, 2), "cy": round((y0 + y1) / 2, 2),
+                         "w": round(x1 - x0, 2), "h": round(y1 - y0, 2), "score": score, "label": query})
+        t3 = time.perf_counter()
+        self.timing = {"preMs": (t1 - t0) * 1e3, "modelMs": (t2 - t1) * 1e3, "postMs": (t3 - t2) * 1e3,
+                       "tokens": int(new.shape[0])}
+        return dets
+
+
 def load(model_id: str, dtype: str = "fp32", device: str | None = None, size: int | None = None) -> Detector:
-    """size: Grounding DINO short-edge resize (default 800); ignored by OWLv2 (fixed 960)."""
+    """size: Grounding DINO short-edge resize (default 800); ignored by OWLv2 (fixed 960) and Qwen2.5-VL."""
     if model_id == GDINO or "grounding-dino" in model_id:
         return GroundingDino(model_id, dtype, device, size)
     if model_id == OWLV2 or "owlv2" in model_id:
         return Owlv2(model_id, dtype, device)
-    raise ValueError(f"unsupported MODEL {model_id!r}; use one of {MODELS}")
+    if "qwen2.5-vl" in model_id.lower():
+        return QwenVL(model_id, dtype, device)
+    raise ValueError(f"unsupported MODEL {model_id!r}; use one of {MODELS + (QWENVL,)}")

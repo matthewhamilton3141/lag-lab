@@ -39,6 +39,11 @@ export const DEFAULTS = {
     interpDelayMs: 300,   // 'interp' renders the target this far in the past
     accelNoise: 4,        // Kalman process noise (m/s^2 spectral density) for both filters
     historyMs: 1500,      // 'rewind' keeps this much history; measurements captured earlier are dropped
+    // 'rewind' (and 'adaptive') raise historyMs to at least p95 lag + intervals x the median
+    // authority capture interval, capped at maxMs, once they have seen 8 readings. A slow
+    // sensor (a VLM, ~1.3 s late, ~1 Hz) then keeps its answers and enough of them for
+    // adaptive to learn from. It never lowers historyMs. null = off (fixed historyMs).
+    autoHistory: { intervals: 10, maxMs: 20000 },
     delayHorizonMs: 300,  // 'delayed' fuses readings this far behind now (PX4's delayed horizon); later ones are dropped
     // Outlier gating for the two Kalman filters (kf-arrival, rewind). A measurement whose
     // squared Mahalanobis innovation d2 = v' S^-1 v exceeds gateChi2 is rejected (counted

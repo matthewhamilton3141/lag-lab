@@ -89,4 +89,18 @@ PX4 drones avoid replay: the filter runs a fixed `delayHorizonMs` (default 300) 
 
 A short horizon drops the GPU's late answers; a long one makes the fast local camera's fresh readings wait. PX4 gets away with it because its "carry forward to now" step integrates the drone's own IMU in real time; a target we only see through late cameras has no such sensor. What it saves is compute, and here there is little to save: rewind does 1.0 to 3.2 filter updates per reading and under 0.5 ms of CPU per second of data. Replay gets expensive with a big state (SLAM, many sensors, a 1 kHz IMU), which is where the delayed horizon earns its place.
 
+## A second late sensor: a vision-language model
+
+`remote/detectors.py` can also serve Qwen2.5-VL-3B (`MODEL=Qwen/Qwen2.5-VL-3B-Instruct ./run.sh`). You ask it to locate the target and it writes a box as JSON. On the scene it answers about 1.2 s late, about once a second (one frame in flight at a time), with a 5 cm median error and some answers more than 1 m off. Grounding DINO is about 0.25 s, 10 per second and 2 cm. Recordings are in `data/recordings/vlm/`: 10 live runs of 60 s, target at 0.6 m/s, speed limit 1.5 m/s, recorded on the GPU box itself so home upload speed plays no part (`tunnel/` holds earlier runs over a congested link).
+
+Two changes were needed. `estimators.autoHistory` makes rewind keep at least the p95 lag plus 10 authority intervals of history (otherwise it drops the VLM's answers, and adaptive has nothing to learn from). It only ever raises `historyMs`, so the Grounding DINO results are unchanged. The speed limit has to fit the target: it is a physical fact the integrator supplies.
+
+| RMSE, 5 seeds | VLM alone | VLM + local camera |
+|---|---|---|
+| Adaptive predict | 21.6-22.4 cm | 1.8-103.5 cm |
+| Rewind & replay | 25.3-26.3 cm | 1.5-103.5 cm |
+| Newest arrival | 43.8-51.0 cm | 10.1-105.3 cm |
+
+With the VLM alone, adaptive wins on every seed. With the local camera added, 3 of 5 runs fail: the local camera locks onto decoys and a slow, sometimes-wrong VLM can't referee it. A stricter check backfires, because the VLM's own mistakes then mute a local camera that is right.
+
 Other clips: `node scripts/make-clip.mjs` renders the before/after clips of the simulated scene (`node scripts/sim-recordings.mjs` first, for the two simulated ones). `docs/prior-art.md` is a sourced brief on what these techniques are called in tracking, robotics and games.

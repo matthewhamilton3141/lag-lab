@@ -346,8 +346,8 @@ test('rewind also matches when late measurements trickle in over time', () => {
   assert.deepEqual(b.estimate(4000), a.estimate(4000));
 });
 
-test('rewind drops measurements older than historyMs', () => {
-  const cfg = mergeConfig(DEFAULTS, { estimators: { historyMs: 500 } });
+test('rewind drops measurements older than historyMs (autoHistory off)', () => {
+  const cfg = mergeConfig(DEFAULTS, { estimators: { historyMs: 500, autoHistory: null } });
   const e = createEstimator('rewind', cfg);
   e.onMeasurement({ id: 1, sensor: 'fast', tCapture: 1000, tArrive: 1010, x: 1, y: 1, sigma: 0.1 }, 1010);
   const before = e.estimate(1700);
@@ -355,14 +355,28 @@ test('rewind drops measurements older than historyMs', () => {
   assert.equal(e.stats().dropped, 1);
   assert.deepEqual(e.estimate(1700), before);
   // in a world: remote latency well past the history horizon
-  const w = createWorld({ sensors: { slow: { latencyMs: 2000, jitterMs: 0 } }, estimators: { historyMs: 1500 } });
+  const w = createWorld({ sensors: { slow: { latencyMs: 2000, jitterMs: 0 } }, estimators: { historyMs: 1500, autoHistory: null } });
   w.advance(5000);
   const st = w.view().stats.rewind;
   assert.ok(st.dropped > 20, `dropped ${st.dropped}`);
 });
 
+test('autoHistory: a remote model 2 s late raises the history, so its answers are kept', () => {
+  const w = createWorld({ sensors: { slow: { latencyMs: 2000, jitterMs: 0 } } });
+  w.advance(10000);
+  const st = w.view().stats.rewind;
+  // Only the first few answers, before it has seen 8 readings, can still be dropped.
+  assert.ok(st.dropped <= 3, `dropped ${st.dropped}`);
+  // And at the defaults it changes nothing: the sim's GPU (220 ms late, 10 Hz) needs
+  // p95 lag + 10 x 100 ms, under the 1.5 s historyMs.
+  const e = createEstimator('rewind', DEFAULTS);
+  const ms = stream();
+  for (const m of ms) e.onMeasurement(m, m.tArrive);
+  assert.equal(e.historyMs(), DEFAULTS.estimators.historyMs);
+});
+
 test('rewind prunes its history to the horizon', () => {
-  const cfg = mergeConfig(DEFAULTS, { estimators: { historyMs: 300 } });
+  const cfg = mergeConfig(DEFAULTS, { estimators: { historyMs: 300, autoHistory: null } });
   const e = createEstimator('rewind', cfg);
   for (const m of stream()) e.onMeasurement(m, m.tCapture);
   assert.ok(e.historySize() <= 11, `history ${e.historySize()}`);

@@ -46,6 +46,39 @@ export function createRewind(getConfig) {
 
   const q = () => getConfig().estimators.accelNoise;
 
+  // Self-sizing history (estimators.autoHistory). The 1.5 s default fits a GPU detector
+  // that answers ~0.25 s late, 10 times a second. A vision-language model answering 1.3 s
+  // late about once a second needs more: enough to hold its latest answers (or rewind
+  // drops them), and enough authority answers for 'adaptive' to judge whether predicting
+  // pays off. So the history is at least historyMs, and at least the p95 lag seen so far
+  // plus `intervals` authority capture intervals (median), capped at maxMs. It only ever
+  // raises historyMs, so sensors that fit the old default behave exactly as before.
+  const LAG_RING = 32;
+  let lags = [];      // recent tArrive - tCapture, all sensors
+  let authCaps = [];  // recent authority capture times, in arrival order
+  let autoMs = 0;     // the history autoHistory asks for (0 = not enough data yet)
+
+  function learnTiming(m, nowMs) {
+    const a = getConfig().estimators.autoHistory;
+    if (!a) return;
+    lags.push((m.tArrive ?? nowMs) - m.tCapture);
+    if (lags.length > LAG_RING) lags.shift();
+    if (m.sensor === getConfig().estimators.authority) {
+      authCaps.push(m.tCapture);
+      if (authCaps.length > 17) authCaps.shift();
+    }
+    if (lags.length < 8 || authCaps.length < 3) return;
+    const sl = lags.slice().sort((x, y) => x - y);
+    const p95 = sl[Math.min(sl.length - 1, Math.floor(sl.length * 0.95))];
+    const caps = authCaps.slice().sort((x, y) => x - y);
+    const gaps = caps.slice(1).map((t, i) => t - caps[i]).sort((x, y) => x - y);
+    const gap = gaps[gaps.length >> 1];
+    autoMs = Math.min(a.maxMs ?? 20000, p95 + (a.intervals ?? 10) * gap);
+  }
+
+  /** The history actually kept: historyMs, raised by autoHistory when the sensors need it. */
+  const historyMs = () => Math.max(getConfig().estimators.historyMs, autoMs);
+
   /** Apply m to filter k in place, at its capture time. Returns { gated, recovered, implausible, associated }. */
   function apply(k, m) {
     // (The earliest measurement in capture order starts the filter, whichever sensor
@@ -54,7 +87,7 @@ export function createRewind(getConfig) {
   }
 
   function prune(nowMs) {
-    const horizon = nowMs - getConfig().estimators.historyMs;
+    const horizon = nowMs - historyMs();
     while (entries.length && entries[0].m.tCapture < horizon) {
       const e = entries.shift();
       base = e.snap;
@@ -69,7 +102,8 @@ export function createRewind(getConfig) {
   return {
     id: 'rewind',
     onMeasurement(m, nowMs) {
-      const horizon = nowMs - getConfig().estimators.historyMs;
+      learnTiming(m, nowMs); // (before the drop check: a too-late reading still teaches it)
+      const horizon = nowMs - historyMs();
       if (m.tCapture < horizon) {
         dropped++; // too late: older than our history, like a game's max lag-comp window
         return;
@@ -118,10 +152,13 @@ export function createRewind(getConfig) {
       base = null;
       cur = createKF();
       rewinds = replayed = dropped = 0;
+      lags = []; authCaps = []; autoMs = 0;
       prunedGated = prunedRecoveries = prunedImplausible = prunedAssociated = 0;
     },
     /** For tests/debugging: how many measurements are in the history right now. */
     historySize: () => entries.length,
+    /** The history length in use right now (ms): historyMs, or more if autoHistory raised it. */
+    historyMs: () => historyMs(),
     /**
      * Read-only view of the history, oldest capture first: [{ m, snap, gated, recovered }].
      * snap is the filter right after m was applied. Used by 'adaptive' to score, in
