@@ -43,12 +43,14 @@ const RECOVER_VEL_MAX_GAP_MS = 500; // velocity from two authority readings only
  *   resid       the last `window` local-vs-GPU disagreements (meters) that PASSED the check
  *   localOk     the verdict of the last check (true until a check fails)
  *   localFailT  capture time of the GPU reading whose check last failed (or null)
+ *   failLast    the GPU primary of the last FAILED check { t, x, y, sigma } since the last
+ *               pass (or null); isolate 'persist' compares the next failure with it
  * All times are capture times (when the photo was taken), in ms.
  */
 export function createKF() {
   return {
     s: [0, 0, 0, 0], P: zeros(), t: 0, ready: false, authMisses: 0, lastAuth: null, anchor: null,
-    locals: [], resid: [], localOk: true, localFailT: null,
+    locals: [], resid: [], localOk: true, localFailT: null, failLast: null,
   };
 }
 
@@ -59,6 +61,7 @@ export function cloneKF(k) {
     anchor: k.anchor ? { ...k.anchor } : null,
     // (the entries of locals are never changed after they are stored, so sharing them is safe)
     locals: k.locals.slice(), resid: k.resid.slice(), localOk: k.localOk, localFailT: k.localFailT,
+    failLast: k.failLast ? { ...k.failLast } : null,
   };
 }
 
@@ -246,7 +249,10 @@ function checkConfig(est, vmax) {
   // It needs the speed limit: step 4 (believe a GPU answer that caught the local
   // detector out) is only safe for a GPU answer the ball could have reached.
   if (!c || !(c.mult > 0) || !(vmax > 0)) return null;
-  return { mult: c.mult, window: c.window ?? 20, maxDtMs: c.maxDtMs ?? 50, freshMs: c.freshMs ?? 350, muteMs: c.muteMs ?? Infinity, rejoinSigmaM: c.rejoinSigmaM ?? 0.4 };
+  return {
+    mult: c.mult, window: c.window ?? 20, maxDtMs: c.maxDtMs ?? 50, freshMs: c.freshMs ?? 350, muteMs: c.muteMs ?? Infinity,
+    rejoinSigmaM: c.rejoinSigmaM ?? 0.4, isolate: c.isolate ?? null, muteMaxMs: c.muteMaxMs ?? 3000, maxTolM: c.maxTolM ?? Infinity,
+  };
 }
 
 /** innovationD2 with the filter's position covariance shrunk so neither sigma exceeds capM. */
@@ -278,20 +284,73 @@ export function localTolerance(k, authSigma, localSigma, mult) {
  * No local reading near that moment: nothing to judge, the verdict stays as it was.
  */
 function crossCheck(k, c, tTaken, cfg) {
+  const v = crossVerdict(k, c, tTaken, cfg);
+  if (!v) return false;
+  k.localOk = v.pass;
+  if (!k.localOk) k.localFailT = tTaken;
+  return !k.localOk;
+}
+
+/**
+ * The check itself, without deciding anything: does GPU candidate c agree with the stored
+ * local reading nearest in capture time (within maxDtMs)? Learns a passing disagreement.
+ * Returns { pass } or null when there is no local reading that close.
+ */
+function crossVerdict(k, c, tTaken, cfg) {
   let best = null;
   for (const l of k.locals) {
     const dt = Math.abs(l.t - tTaken);
     if (dt <= cfg.maxDtMs && (!best || dt < Math.abs(best.t - tTaken))) best = l;
   }
-  if (!best) return false;
+  if (!best) return null;
   const r = Math.hypot(c.x - best.x, c.y - best.y);
-  k.localOk = r <= localTolerance(k, c.sigma, best.sigma, cfg.mult);
-  if (!k.localOk) k.localFailT = tTaken;
-  if (k.localOk) {
+  const pass = r <= Math.min(cfg.maxTolM, localTolerance(k, c.sigma, best.sigma, cfg.mult));
+  if (pass) {
     k.resid.push(r);
     if (k.resid.length > cfg.window) k.resid.shift();
   }
-  return !k.localOk;
+  return { pass };
+}
+
+/**
+ * isolate 'persist': who is wrong when the GPU and the local detector disagree?
+ * The old rule assumes the GPU is always right. That holds for a GPU detector that is
+ * accurate and answers 10 times a second; it fails for a vision-language model that
+ * answers once a second and is sometimes wrong. Then a one-off VLM mistake mutes a local
+ * detector that was right, and a local detector slowly sliding onto a decoy goes
+ * uncaught, because the 300 ms mute ends long before the next check.
+ * The evidence used instead is persistence. The two sensors fail differently: the VLM
+ * looks at every frame from scratch, so its mistakes rarely repeat; the local detector
+ * tracks, so once it is on a decoy it stays there. So:
+ *   - a pass clears everything: the local detector is fine;
+ *   - one failure is ambiguous: nothing is muted, the GPU answer faces the normal gate;
+ *   - a failure right after another, whose GPU answer is consistent with the previous
+ *     failing one (reachable from it at the speed limit), means two independent looks
+ *     agree with each other and not with the local detector: it is ISOLATED. The filter
+ *     resets onto the GPU answer (the local detector has been dragging it) and the local
+ *     detector stays muted until a check passes again (at most muteMaxMs, so a GPU that
+ *     goes quiet can't mute it for ever);
+ *   - a failure whose GPU answer is NOT consistent with the previous one means the GPU
+ *     is the erratic one: it just becomes the new comparison point.
+ * Returns 'isolated' when this reading isolated the local detector, else null.
+ */
+function persistCheck(k, c, tTaken, cfg, vmax) {
+  const v = crossVerdict(k, c, tTaken, cfg);
+  if (!v) return null;
+  if (v.pass) {
+    k.localOk = true;
+    k.failLast = null;
+    return null;
+  }
+  const prev = k.failLast;
+  k.failLast = { t: tTaken, x: c.x, y: c.y, sigma: c.sigma };
+  const consistent = !!prev && tTaken > prev.t &&
+    Math.hypot(c.x - prev.x, c.y - prev.y) <= (vmax * (tTaken - prev.t)) / 1000 + 3 * Math.hypot(c.sigma, prev.sigma);
+  if (!consistent) return null;
+  const was = k.localOk;
+  k.localOk = false;
+  k.localFailT = tTaken;
+  return was ? 'isolated' : null; // already muted: the mute is just extended
 }
 
 /**
@@ -352,11 +411,13 @@ export function applyGated(k, m, tMs, est) {
 
   const chk = checkConfig(est, vmax);
   let caught = false; // this GPU reading caught the local detector out: believe it
+  let isolated = false; // isolate 'persist': this GPU reading isolated the local detector
   if (chk && !auth) {
     k.locals.push({ t: tTaken, x: m.x, y: m.y, sigma: m.sigma });
     if (k.locals.length > LOCAL_RING) k.locals.shift();
   } else if (chk && k.ready && reachable(k, cands[0], tTaken, vmax)) {
-    caught = crossCheck(k, cands[0], tTaken, chk) && !!k.anchor && Math.abs(tTaken - k.anchor.t) <= chk.freshMs;
+    if (chk.isolate === 'persist') isolated = persistCheck(k, cands[0], tTaken, chk, vmax) === 'isolated';
+    else caught = crossCheck(k, cands[0], tTaken, chk) && !!k.anchor && Math.abs(tTaken - k.anchor.t) <= chk.freshMs;
   }
 
   if (!k.ready) {
@@ -369,13 +430,33 @@ export function applyGated(k, m, tMs, est) {
     return out(false);
   }
   predictKF(k, tMs, est.accelNoise);
+  if (isolated) {
+    // Two consistent GPU answers in a row say the local detector is on something else, and
+    // it has been dragging the filter: start again from the GPU answer, moving the way the
+    // two GPU answers moved (if that is a possible speed), with a new filter's uncertainty.
+    const c = cands[0], prev = k.lastAuth;
+    initKF(k, c.x, c.y, c.sigma, k.t);
+    const gap = prev ? tTaken - prev.t : Infinity;
+    if (gap > 0 && gap < 3000) {
+      const vx = ((c.x - prev.x) * 1000) / gap, vy = ((c.y - prev.y) * 1000) / gap;
+      if (Math.hypot(vx, vy) <= vmax) { k.s[2] = vx; k.s[3] = vy; }
+    }
+    k.authMisses = 0;
+    useAuth(k, c, tTaken, true);
+    return out(true, true);
+  }
+  // isolate 'persist': muted until a check passes, but at most muteMaxMs.
+  if (chk?.isolate === 'persist' && !auth && !k.localOk) {
+    if (!(tTaken - k.localFailT > chk.muteMaxMs)) return out(true);
+    if (cappedD2(k, m.x, m.y, m.sigma, chk.rejoinSigmaM) > est.gateChi2) return out(true);
+  }
   // Muted: the GPU caught the local detector out. But only for muteMs after that GPU photo:
   // if the GPU then goes quiet (a 900 ms latency spike happens live), a mute that waits for
   // the next GPU answer leaves the filter coasting blind, even when the local detector is
   // back on the ball. After muteMs the local readings face the normal gate again, which by
   // then is anchored on the GPU answer that caught the mismatch, so a decoy far away still
   // fails it.
-  if (chk && !auth && !k.localOk) {
+  if (chk && chk.isolate !== 'persist' && !auth && !k.localOk) {
     if (!(tTaken - k.localFailT > chk.muteMs)) return out(true);
     // ...and while it is still under suspicion, it must be near where we expect the ball by
     // an absolute yardstick: the gate is computed as if the filter's position sigma were at

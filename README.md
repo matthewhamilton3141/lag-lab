@@ -95,12 +95,18 @@ A short horizon drops the GPU's late answers; a long one makes the fast local ca
 
 Two changes were needed. `estimators.autoHistory` makes rewind keep at least the p95 lag plus 10 authority intervals of history (otherwise it drops the VLM's answers, and adaptive has nothing to learn from). It only ever raises `historyMs`, so the Grounding DINO results are unchanged. The speed limit has to fit the target: it is a physical fact the integrator supplies.
 
-| RMSE, 5 seeds | VLM alone | VLM + local camera |
-|---|---|---|
-| Adaptive predict | 21.6-22.4 cm | 1.8-103.5 cm |
-| Rewind & replay | 25.3-26.3 cm | 1.5-103.5 cm |
-| Newest arrival | 43.8-51.0 cm | 10.1-105.3 cm |
+Note: `split-brain.mjs --remote-only` means the VLM plus a *simulated* local camera (honest, 30 cm noise, no decoys), not the VLM alone. "VLM alone" below is the same runs with the local readings removed.
 
-With the VLM alone, adaptive wins on every seed. With the local camera added, 3 of 5 runs fail: the local camera locks onto decoys and a slow, sometimes-wrong VLM can't referee it. A stricter check backfires, because the VLM's own mistakes then mute a local camera that is right.
+| RMSE, median of 5 seeds | VLM alone | VLM + honest simulated camera | VLM + real local detector |
+|---|---|---|---|
+| Newest arrival | 131 cm | 44.7 cm | 75.0 cm |
+| Rewind & replay | 215 cm | 26.2 cm | 74.5 cm |
+| Adaptive predict | 147 cm | **22.2 cm** (best on every seed) | 74.5 cm |
+
+- **VLM alone:** nothing beats newest arrival. At about 1.9 s of average staleness a 0.6 m/s wandering target is about a metre away, and it isn't predictable over that span. Adaptive gets back most of what rewind loses.
+- **With an honest fast camera** the layer works: adaptive wins on every seed.
+- **With the real local detector**, 3 of 5 runs fail: it locks onto decoys and a slow, sometimes-wrong VLM can't referee it. The default cross-check assumes the GPU is always right.
+
+`estimators.localCheck.isolate: 'persist'` (opt-in) decides who is wrong by persistence instead. A VLM looks at every frame from scratch, so its mistakes rarely repeat; a tracking local detector stays on its decoy. One disagreement mutes nothing. Two in a row, with the two GPU answers consistent with each other, reset the filter onto the GPU and mute the local detector until a check passes (at most `muteMaxMs`). With `mult: 6`, so ordinary VLM noise isn't read as disagreement: VLM + local detector adaptive 74.8 / 74.5 / 12.1 / 103.5 / 1.8 -> 72.8 / 74.6 / 12.0 / 74.7 / 1.9 cm (s1-s5). That's a modest gain. Dropping exactly the local readings more than 30 cm off (an oracle) would give a 48.6 cm median, so most of the loss is the time before the second disagreement. On the 30 Grounding DINO recordings the same rule is slightly worse (median 15.4 -> 16.0 cm, worse on 21), because there the GPU really is right. So it stays off by default: no single fixed rule is right for both sensors.
 
 Other clips: `node scripts/make-clip.mjs` renders the before/after clips of the simulated scene (`node scripts/sim-recordings.mjs` first, for the two simulated ones). `docs/prior-art.md` is a sourced brief on what these techniques are called in tracking, robotics and games.
