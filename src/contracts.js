@@ -153,6 +153,13 @@ export const DEFAULTS = {
     // mult 0) turns it off and restores the previous behaviour exactly. Rewind re-decides
     // all of it in capture order on every replay (its memory is in the snapshots), so it
     // stays order-independent.
+    // isolate (opt-in, src/sim/estimators/kf.js): null = the rule above (the GPU is believed).
+    // 'persist' = one disagreement mutes nothing, two in a row with consistent GPU answers
+    // isolate the local detector. 'auto' = the rule above while the GPU's record says it is
+    // reliable, 'persist' (mult 6) once more than 5% of checks are one-off failures. Grounding
+    // DINO stays at 0-3.7% (all 30 live recordings identical); a VLM reaches 6.7-16%. Off by
+    // default: on 5 closed-loop VLM runs it did not shorten the local detector's lock-ons,
+    // which last about as long as two VLM answers plus its lag, whatever the rule.
     localCheck: { mult: 4, window: 20, maxDtMs: 50, freshMs: 350, muteMs: 300, rejoinSigmaM: 0.3 },
   },
 

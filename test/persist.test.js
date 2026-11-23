@@ -81,9 +81,20 @@ test('rewind stays order-independent with isolate persist (live VLM data)', () =
   }
 });
 
+const rmse = (f, patch) => replayRecording(JSON.parse(readFileSync(new URL(`../data/recordings/${f}`, import.meta.url), 'utf8')), patch).find((r) => r.id === 'adaptive').rmse;
+const TRUST = { estimators: { localCheck: { isolate: null } } }; // the rule that always believes the GPU
+
 test('live VLM + local runs: persist helps where the local detector locked on, keeps the good run', () => {
   const vlm = { estimators: { localCheck: { mult: 6, isolate: 'persist' } } };
-  const rmse = (s, patch) => replayRecording(JSON.parse(readFileSync(new URL(`../data/recordings/vlm/both-wander-s${s}.json`, import.meta.url), 'utf8')), patch).find((r) => r.id === 'adaptive').rmse;
-  assert.ok(rmse(4, vlm) < rmse(4) - 0.2, 's4: the lock-on run');
-  assert.ok(rmse(5, vlm) < rmse(5) + 0.01, 's5: the good run stays good');
+  assert.ok(rmse('vlm/both-wander-s4.json', vlm) < rmse('vlm/both-wander-s4.json', TRUST) - 0.2, 's4: the lock-on run');
+  assert.ok(rmse('vlm/both-wander-s5.json', vlm) < rmse('vlm/both-wander-s5.json', TRUST) + 0.01, 's5: the good run stays good');
+});
+
+test('auto: Grounding DINO keeps the trusting rule exactly, the VLM gets the persistence rule', () => {
+  const AUTO = { estimators: { localCheck: { isolate: 'auto' } } };
+  for (const f of ['estimate-wander-s1.json', 'estimate-zigzag-s2.json', 'alts/estimate-wander-s5.json', 'localcheck/on-estimate-wander-s1.json']) {
+    assert.equal(rmse(f, AUTO), rmse(f, TRUST), f);
+  }
+  assert.ok(rmse('vlm/both-wander-s4.json', AUTO) < rmse('vlm/both-wander-s4.json', TRUST) - 0.1, 'VLM s4');
+  assert.ok(rmse('vlm/both-wander-s5.json', AUTO) < rmse('vlm/both-wander-s5.json', TRUST) + 0.01, 'VLM s5');
 });
