@@ -10,5 +10,10 @@
     "minScore": 0.3,
     "minSizePx": 28
   },
-  "note": "Recorded while the detector still saw grayscale frames (before remote/server.py kept colour). Kept as the negative result: prediction loses on this motion."
+  "note": "Recorded while the detector still saw grayscale frames (before remote/server.py kept colour). Kept as the negative result: prediction loses on this motion.",
+  "local": {
+    "feature": "bright",
+    "threshold": 150,
+    "note": "dumb fast detector: gray above this; ball p50 199, scene p99 190 (floodlights, line, shoes)"
+  }
 }

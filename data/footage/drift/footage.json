@@ -9,5 +9,10 @@
   "to": 4.6,
   "ref": {
     "missCost": 1
+  },
+  "local": {
+    "feature": "red",
+    "threshold": 25,
+    "note": "dumb fast detector: red pixels (R - max(G, B)) above this; car p50 30, scene p99 15"
   }
 }

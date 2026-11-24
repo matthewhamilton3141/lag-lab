@@ -180,4 +180,23 @@ Still open:
 - A moving camera, for the scenery map.
 - An object that is still when the map starts is learned as scenery, and for its first ~0.8 s of moving it isn't judged.
 
+### A fast detector on real footage
+
+`scripts/footage-local.mjs <name>` adds a fast local detector to the real-footage runs. It is closed loop: it searches near the adaptive estimate. The slow sensor is the real Grounding DINO, with exactly the answers and delays recorded live. The sim's dark-blob detector means nothing on a red car or a white ball, so each `footage.json` names an equally dumb one under `local`: red pixels for `drift`, bright pixels for `juggle`, with thresholds measured on the object versus the scene. Results are the median of 5 runs' median error, as in the table above:
+
+| | `drift` adaptive | `drift` rewind | `drift` newest | `juggle` adaptive | `juggle` newest |
+|---|---|---|---|---|---|
+| GPU alone (as recorded) | 9.1 cm | 8.9 | 38.9 | 19.6 | 18.2 |
+| + fast detector, told sigma 0.30 m (the sim default) | 9.8 | 9.5 | 6.7 | 20.9 | 18.1 |
+| + fast detector, with the scenery map | 10.5 | 9.9 | 6.8 | 20.8 | 17.3 |
+| + fast detector, sigma matched to its real error | 7.2 (0.03 m) | **6.0** | 6.8 | 17.9 (0.1 m) | 16.0 |
+
+What real frames showed:
+
+- **The scenery map has nothing to do on `drift`.** The red detector never locks onto a parked car: 105 of 115 frames are within half a car width, 0 are off by more than 2 widths, and the median error is 3.5 cm. The static decoys that dominate the sim aren't decoys to this detector.
+- **The fast sensor's sigma decides who wins.** Told 30 cm, the filters smooth a 3.5 cm sensor and lose to newest arrival. Told the truth, rewind wins. The layer can't take sigma as a hand-set constant: it has to learn it per sensor, for example from the fast sensor's disagreement with the slow one. `localCheck` already learns that spread for its tolerance.
+- **On `juggle` the decoys move.** They are the player's white shoes, plus floodlight flares that change the whole image (39 of 304 readings are more than 2 ball widths off). The scenery map can't help with moving decoys, as the stress test predicted. This clip needs an appearance or continuity check.
+
+Caveats: the "truth" is the GPU's own offline track, the clips are 4.6 s and 12.4 s long, and the thresholds were set by looking at these clips.
+
 Other clips: `node scripts/make-clip.mjs` renders the before/after clips of the simulated scene (`node scripts/sim-recordings.mjs` first, for the two simulated ones). `docs/prior-art.md` is a sourced brief on what these techniques are called in tracking, robotics and games.
