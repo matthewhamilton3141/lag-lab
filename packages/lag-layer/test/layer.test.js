@@ -113,3 +113,39 @@ test('candidates(): no identity opinion -> nearest to the estimate; frames must 
   assert.throws(() => layer.candidates('cam', 30, [], { sigma: 0.05 }), /capture order/);
   assert.throws(() => layer.candidates('cam', 60, []), /sigma/);
 });
+
+test('identity: "not in this frame" answers reject the tracks that were inside it', () => {
+  const layer = createLagLayer({ authority: 'vlm', estimator: 'rewind', identity: true });
+  const id = layer.identity();
+  // Two candidates 3 m apart, both still, from t=0 to 3 s.
+  const A = { x: 1, y: 1 }, B = { x: 4, y: 1 };
+  const inLeft = (p) => p.x < 2.5; // the answered frame only saw the left half
+  let used = null;
+  for (let t = 0; t <= 3000; t += 33) {
+    if (t === 1980 || t === 2508) layer.absent(t - 1200, inLeft); // two answers: nothing at A's side
+    used = layer.candidates('cam', t, [A, B], { sigma: 0.03, nowMs: t });
+  }
+  assert.equal(id.stats().absent, 2);
+  assert.ok(id.tracks().find((tr) => tr.x < 2.5).score <= -1.5, 'A was in view, twice, and was not the target');
+  assert.deepEqual(used, B, 'with no opinion yet, the fallback skips the rejected track');
+  // Only A in view now: it is rejected, so there is no reading at all.
+  assert.equal(layer.candidates('cam', 3033, [A], { sigma: 0.03, nowMs: 3033 }), null);
+  assert.equal(createLagLayer().absent(0, () => true), false, 'no identity: absent() does nothing');
+});
+
+test('maxCoastMs: with no readings the estimate stops extrapolating', () => {
+  const make = (maxCoastMs) => {
+    const layer = createLagLayer({ authority: 'vlm', estimator: 'rewind', maxCoastMs });
+    feed(layer, stream(2000));
+    return layer;
+  };
+  const free = make(null).estimate(10000), held = make(1000);
+  const last = 2000, e = held.estimate(10000), e2 = held.estimate(20000);
+  assert.ok(Math.abs(free.x - at(10000).x) < 0.05, 'without it: flies on at the last velocity');
+  assert.ok(Math.abs(e.x - at(last + 1000).x) < 0.05 && e.vx === 0 && e.vy === 0, JSON.stringify(e));
+  assert.equal(e2.x, e.x);
+  assert.ok(e2.sigma > e.sigma, 'sigma keeps growing');
+  const a = createLagLayer({ authority: 'vlm', maxCoastMs: 1000 });
+  feed(a, stream(2000));
+  assert.equal(a.estimate(9000).vx, 0, 'adaptive too');
+});

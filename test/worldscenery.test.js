@@ -80,3 +80,17 @@ test('moving camera with a twin: holding until identity is settled keeps the bal
   assert.ok(hold.camera.heldMs > 1000, `held ${hold.camera.heldMs} ms`);
   assert.ok(hold.camera.inView > 0.9 && hold.adaptive < 0.15, JSON.stringify({ inView: hold.camera.inView, adaptive: hold.adaptive }));
 });
+
+test('moving camera, fast target that leaves the view: absent answers + search find it again', () => {
+  // GDINO profile, seed 4: the 2.5 m/s ball leaves the window before the first votes and the
+  // robot follows the twin. Without a search it stays lost until the ball happens by (16 s).
+  const camera = { mode: 'robot', odometry: { scale: 0.03, walkM2PerM: 0.0004, jitterM: 0.01 }, register: { radiusPx: 3 }, holdUntilIdentified: true };
+  const live = { sceneryMap: true, localAppearance: true, localIdentity: true };
+  const run = (extra, liveExtra) => runPerceptionBench({ profile: 'gdino', seed: 4, seconds: 10, stress: ['twin'],
+    patch: { live: { ...live, ...liveExtra, camera: { ...camera, ...extra } }, estimators: { localCheck: null, maxCoastMs: 1000 } } });
+  const lost = run({}, {});
+  const found = run({ search: true }, { absentVotes: true });
+  assert.ok(lost.over1s > 7, `no search: ${lost.over1s} s >1 m off`);
+  assert.equal(found.camera.search.losses, 1);
+  assert.ok(found.over1s < 3 && found.camera.inView > 0.6, JSON.stringify({ over1s: found.over1s, inView: found.camera.inView }));
+});

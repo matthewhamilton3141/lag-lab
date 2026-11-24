@@ -59,6 +59,8 @@ export interface LayerOptions {
   /** Cross-check of fast readings against the authority. null = off (recommended with identity). */
   localCheck?: LocalCheckOptions | null;
   /** Learn the fast sensor's sigma, e.g. { window: 100 }. Only for a fast side that checks itself. */
+  /** No reading for this long (ms): stop extrapolating (zero velocity, sigma keeps growing). */
+  maxCoastMs?: number | null;
   learnSigma?: { window?: number; minSamples?: number; maxDtMs?: number; minM?: number; maxM?: number; quantile?: number } | null;
   adaptive?: { prior?: number };
   /** Track identity from late answers. objectWidthM scales its distances. */
@@ -83,6 +85,8 @@ export interface IdentityOptions {
   mixM: number;
   maxTracks: number;
   waitIfSeveral: boolean;
+  absentWeight: number;
+  rejectBelow: number;
 }
 
 export interface LayerStats {
@@ -100,6 +104,10 @@ export interface IdentityTracker {
   opts: IdentityOptions;
   update(t: number, cands: { x: number; y: number }[]): void;
   vote(tCapture: number, x: number, y: number): void;
+  /** Votes against every track that was inside the answered frame at tCapture. */
+  absent(tCapture: number, inside: (p: { x: number; y: number }) => boolean): void;
+  /** After update(): whether candidate i's track is known not to be the target. */
+  rejected(i: number): boolean;
   /** Index of the target's candidate, -1 if not seen this frame, null if no opinion yet. */
   pick(): number | null;
   reset(): void;
@@ -113,6 +121,8 @@ export interface LagLayer {
   push(reading: Reading, nowMs: number): void;
   /** One fast-detector frame with all its candidates (best first). Returns the one used, or null. */
   candidates(sensor: string, tCapture: number, cands: Candidate[], opts: { sigma: number; nowMs?: number }): Candidate | null;
+  /** The authority found no target in the frame captured at tCapture; inside(p): was p in that frame. Identity only. */
+  absent(tCapture: number, inside: (p: { x: number; y: number }) => boolean): boolean;
   /** Where the target is at nowMs, or null before any reading. */
   estimate(nowMs: number): Estimate | null;
   stats(): LayerStats;

@@ -28,6 +28,13 @@
 // vote). Once it has an opinion, an unseen target gives no reading at all rather than the
 // nearest other blob.
 //
+// "No target in this frame" is an answer too (absent(), opt-in by calling it): every track
+// that was inside the answered frame at its capture time gets absentWeight votes AGAINST it.
+// A track whose score falls to rejectBelow or less is known not to be the target: with no
+// opinion yet, the fallback rule skips it (rejected(i)), and if every candidate is rejected
+// there is no reading at all. That is what stops a camera that follows a decoy from
+// following it forever once the real target has left the view.
+//
 // This is generic: candidates in meters with a timestamp, answers with a capture time.
 // Nothing about the scene or the renderer.
 
@@ -47,6 +54,9 @@ export const IDENTITY_DEFAULTS = {
   mixM: 0.8,          // tracks this close have their votes averaged (identity uncertain)
   maxTracks: 16,
   waitIfSeveral: false, // no opinion yet and more than one candidate: no reading (don't guess)
+  absentWeight: 1,    // absent(): votes against each track inside the answered frame ...
+  rejectBelow: -1.5,  // ... and a track at or below this score is not the target (two net
+                      //     absent answers: one false "nothing here" must not reject the target)
 };
 
 /**
@@ -60,7 +70,7 @@ export function createIdentityTracker(opts = {}) {
   let targetId = null;
   let lastT = null;
   let assigned = [];   // this frame: track for each candidate index
-  const stats = { frames: 0, tracks: 0, votes: 0, ambiguous: 0, unmatched: 0, switches: 0, mixes: 0, revived: 0, noTarget: 0, waited: 0 };
+  const stats = { frames: 0, tracks: 0, votes: 0, ambiguous: 0, unmatched: 0, switches: 0, mixes: 0, revived: 0, noTarget: 0, waited: 0, absent: 0, against: 0, rejected: 0 };
 
   const decay = (s, dt) => (dt > 0 ? s * 0.5 ** (dt / o.halfLifeMs) : s);
   function age(t) {
@@ -186,6 +196,24 @@ export function createIdentityTracker(opts = {}) {
   }
 
   /**
+   * A late answer about the frame captured at tc found no target. inside(p) tells whether a
+   * world point was inside that frame (leave a margin: a target at the edge may be missed).
+   * Every track that was inside then gets absentWeight votes against it.
+   */
+  function absent(tc, inside) {
+    if (lastT === null) return;
+    age(lastT);
+    stats.absent++;
+    for (const tr of [...tracks, ...lost]) {
+      const p = at(tr, tc);
+      if (p && inside(p)) { tr.score -= o.absentWeight; stats.against++; }
+    }
+  }
+
+  /** After update(): whether candidate i's track is known not to be the target. */
+  const rejected = (i) => Boolean(assigned[i] && assigned[i].score <= o.rejectBelow);
+
+  /**
    * After update(): the index of the target's candidate, -1 if the target is not seen
    * this frame, or null when there is no opinion yet (use the usual rule).
    */
@@ -197,6 +225,7 @@ export function createIdentityTracker(opts = {}) {
     if (!best || best.score < o.minVotes) {
       if (curLost && curLost.score >= o.minVotes) { stats.noTarget++; return -1; }
       if (o.waitIfSeveral && assigned.filter(Boolean).length > 1) { stats.waited++; return -1; }
+      if (assigned.length && assigned.every((tr, i) => rejected(i))) { stats.rejected++; return -1; }
       return null;
     }
     const curScore = cur?.score ?? curLost?.score ?? -Infinity;
@@ -217,6 +246,8 @@ export function createIdentityTracker(opts = {}) {
     opts: o,
     update,
     vote,
+    absent,
+    rejected,
     pick,
     reset,
     target: () => {

@@ -104,6 +104,16 @@ export function createAdaptive(getConfig) {
       const h = Math.max(0, nowMs - k.t);
       const g = gain(h);
       lastGain = g;
+      const mc = getConfig().estimators.maxCoastMs;
+      if (mc != null && h > mc) {
+        // Lost (maxCoastMs): stop where this estimate was maxCoastMs after the newest capture.
+        const gc = gain(mc);
+        const pc = peekKF(k, k.t + mc, q());
+        return {
+          x: k.s[0] + gc * (pc.x - k.s[0]), y: k.s[1] + gc * (pc.y - k.s[1]),
+          vx: 0, vy: 0, sigma: peekKF(k, nowMs, q()).sigma,
+        };
+      }
       const p = peekKF(k, nowMs, q()); // full prediction (what rewind reports)
       return {
         x: k.s[0] + g * (p.x - k.s[0]),

@@ -33,10 +33,12 @@ export function createWorld(patch) {
   let t, target, sensors, estimators, robots, inFlight, recent, trail, injected;
   let ids, winQ, winHead, winSum, winCount, series, lastErr, lastChase, lastEst;
   let hold = false;       // setHold(): robots stay put (the live driver's moving camera)
+  let goal = null;        // setGoal(): robots drive here instead of chasing their estimates
 
   function build() {
     t = 0;
     hold = false;
+    goal = null;
     const seed = config.seed;
     target = createTarget(getConfig, streamFor(seed, 'target'));
     ids = { value: 0 };
@@ -101,7 +103,7 @@ export function createWorld(patch) {
     for (const id of ESTIMATOR_IDS) {
       const est = estimators[id].estimate(t);
       lastEst[id] = est;
-      robots[id].step(TICK_MS, hold ? null : est);
+      robots[id].step(TICK_MS, hold ? null : goal ? { x: goal.x, y: goal.y, vx: 0, vy: 0 } : est);
       const e = est ? dist(est, truth) : null;
       lastErr[id] = e;
       lastChase[id] = dist(robots[id].state(), truth);
@@ -246,6 +248,13 @@ export function createWorld(patch) {
      */
     setHold(flag) {
       hold = Boolean(flag);
+    },
+    /**
+     * Drive every robot to {x, y} instead of its estimate (a search), or null to chase the
+     * estimates again. setHold() wins over it. Not part of the UI contract, like setHold().
+     */
+    setGoal(g) {
+      goal = g && Number.isFinite(g.x) && Number.isFinite(g.y) ? { x: g.x, y: g.y } : null;
     },
     peek() {
       const est = lastEst[config.active] ?? null;

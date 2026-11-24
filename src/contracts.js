@@ -167,6 +167,10 @@ export const DEFAULTS = {
     // own sigma, as before). e.g. { window: 100 }. Only with a fast detector that checks itself:
     // with one that locks onto decoys it makes things worse (kf.js, learnSigma).
     learnSigma: null,
+    // maxCoastMs (opt-in): with no reading for this long, the estimate stops extrapolating:
+    // it stays where the motion model put it maxCoastMs after the newest capture, with zero
+    // velocity (sigma keeps growing). null = predict forward forever, as before.
+    maxCoastMs: null,
   },
 
   chartWindowMs: 10000,   // rolling window for rmse and series

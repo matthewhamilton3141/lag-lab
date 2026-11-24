@@ -86,11 +86,13 @@ export function createLagLayer(options = {}) {
       if (k !== null) chosen = k >= 0 ? cands[k] : null;
     }
     if (k === null && cands.length) {
+      // the usual rule, minus any candidate identity knows is not the target
+      const okC = cands.filter((c, i) => !id || !id.rejected(i));
       const e = est.estimate(nowMs);
-      if (!e) chosen = cands[0];
+      if (!e) chosen = okC[0] ?? null;
       else {
         let bd = Infinity;
-        for (const c of cands) {
+        for (const c of okC) {
           const d = Math.hypot(c.x - e.x, c.y - e.y);
           if (d <= gateM && d < bd) { bd = d; chosen = c; }
         }
@@ -100,9 +102,21 @@ export function createLagLayer(options = {}) {
     return chosen;
   }
 
+  /**
+   * The authority looked at the frame captured at tCapture and found no target. inside(p)
+   * says whether a point was in that frame. Identity only: tracks that were inside get
+   * votes against them. Returns false (and does nothing) without identity.
+   */
+  function absent(tCapture, inside) {
+    if (!id) return false;
+    id.absent(tCapture, inside);
+    return true;
+  }
+
   return {
     push,
     candidates,
+    absent,
     /** Where the target is at nowMs: { x, y, vx, vy, sigma }, or null before any reading. */
     estimate: (nowMs) => est.estimate(nowMs),
     stats: () => ({ ...est.stats(), ...(id ? { identity: id.stats() } : {}) }),

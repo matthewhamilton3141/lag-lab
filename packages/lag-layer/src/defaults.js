@@ -38,6 +38,11 @@ export const LAYER_DEFAULTS = {
   // { window: 100 }. null = use each reading's own sigma. Only for a fast detector that checks
   // itself: with one that locks onto decoys it makes things worse.
   learnSigma: null,
+  // With no reading for this long (ms), stop extrapolating: the estimate stays where the
+  // motion model put it maxCoastMs after the newest capture, with zero velocity, and only its
+  // sigma keeps growing. For a target that can leave the sensors' view: without it, a lost
+  // target's estimate flies off at its last velocity. null = predict forward forever.
+  maxCoastMs: null,
 };
 
 // Identity tracker defaults (identity.js) are IDENTITY_DEFAULTS there. Distances were tuned

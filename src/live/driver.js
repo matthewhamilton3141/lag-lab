@@ -34,6 +34,10 @@
 //     every candidate is tracked, each late (slow) answer votes for the track that was
 //     there at its capture time, and the most-voted track is the reading (identity.js).
 //     For a moving decoy that looks just like the target.
+//   config.live.absentVotes: true (opt-in, with localIdentity)  a late answer that found no
+//     target ("not in this frame": a remote reply with no detection at minScore, or
+//     driver.slowAbsent(tCapture) from an injected slow sensor) votes AGAINST every track that
+//     was inside that frame at its capture time; a rejected track is never the reading.
 //
 // Moving camera (config.live.camera, absent = the fixed camera that sees the whole world):
 //   { mode: 'robot', widthPx, heightPx, odometry, register, worldMap, convertAt }
@@ -53,6 +57,13 @@
 //   target yet and sees more than one candidate track, the robot stays put (world.setHold),
 //   so a start-up guess can't drive the real target out of view before the late answers
 //   have voted. At most maxMs (default 10000) of holding in all.
+//   search: true | { lostAfter, lostMs, dwellMs, overlap } (opt-in, needs absentVotes): the
+//   target is lost after lostAfter (2) "not in this frame" answers in a row, spanning at least
+//   lostMs (1000), with no answer that found it. The robot then searches instead of chasing
+//   the estimate (world.setGoal): first where the target was last reported, then a sweep of
+//   camera-sized views over the whole world, nearest first (views overlap by `overlap`,
+//   0.2). It moves on from a view once an answer about a frame taken there found nothing,
+//   or after dwellMs (4000). Any answer that finds a target ends the search.
 
 import { TICK_MS } from '../contracts.js';
 import { LIVE_DEFAULTS } from './protocol.js';
@@ -104,10 +115,12 @@ export function createLiveDriver({
   let lastT = -1;
   let schedules, truthHist, held, flying, last, localStats, remoteErr, remoteLag, lastLocalHit, lastInjectError, checks;
   let cam; // moving-camera state (live.camera), null for the fixed camera
+  let absentCount = 0; // late answers that found no target (absentVotes)
 
   function resetState() {
     epoch++;
     schedules = { fast: createSchedule('fast'), slow: createSchedule('slow') };
+    absentCount = 0;
     truthHist = new Map();   // t -> {x, y}
     held = [];               // local results waiting for their release time
     flying = new Map();      // remote frames in flight: key -> {sensor, tCapture, x, y}
@@ -125,8 +138,9 @@ export function createLiveDriver({
   const CAMERA_DEFAULTS = {
     mode: 'fixed', widthPx: 320, heightPx: 192,
     odometry: { scale: 0, walkM2PerM: 0, jitterM: 0 },
-    register: null, worldMap: true, convertAt: 'capture', holdUntilIdentified: null,
+    register: null, worldMap: true, convertAt: 'capture', holdUntilIdentified: null, search: null,
   };
+  const SEARCH_DEFAULTS = { lostAfter: 2, lostMs: 1000, dwellMs: 4000, overlap: 0.2, arriveM: 0.5 };
   /** live.camera with defaults, or null for the fixed camera. */
   function cameraConfig() {
     const c = cfg.live.camera;
@@ -147,6 +161,8 @@ export function createLiveDriver({
         poses: createPoseHistory({ historyMs: 30000 }),
         err: [], regShift: [], frames: 0,
         heldMs: 0, holding: false, lastHoldT: null, // holdUntilIdentified
+        // search: absent answers since the last answer that found something, the search
+        search: { streak: 0, firstAbsentT: null, lastFound: null, active: false, goal: null, queue: [], arriveT: null, losses: 0, ms: 0, views: 0, lastT: null },
       };
     }
     const o = cc.odometry;
@@ -186,7 +202,7 @@ export function createLiveDriver({
         checks.identity = id;
         // Late answers vote as they reach the estimators, whoever injected them.
         if (typeof world.tap === 'function') {
-          checks.untap = world.tap({ onDeliver(m) { if (m.sensor === 'slow') id.vote(m.tCapture, m.x, m.y); } });
+          checks.untap = world.tap({ onDeliver(m) { if (m.sensor === 'slow') { id.vote(m.tCapture, m.x, m.y); slowFound(m); } } });
         }
       }
     }
@@ -266,6 +282,97 @@ export function createLiveDriver({
     held = keep;
   }
 
+  /**
+   * A late answer about the frame captured at tCapture found no target (absentVotes):
+   * tracks inside that frame get votes against them, and the search counts it.
+   */
+  function slowAbsent(tCapture) {
+    if (stopped || !cfg.live.absentVotes) return false;
+    const id = localChecks()?.identity;
+    if (!id) return false;
+    const cc = cameraConfig();
+    let inside = () => true; // the fixed camera sees the whole world
+    if (cc) {
+      const o = cam?.poses.at(tCapture);
+      if (!o) return false;
+      const W = cc.widthPx / 32, H = cc.heightPx / 32, m = Math.min(0.3, W / 4, H / 4); // a margin: the edge may be missed
+      inside = (q) => q.x >= o.x + m && q.x <= o.x + W - m && q.y >= o.y + m && q.y <= o.y + H - m;
+    }
+    id.absent(tCapture, inside);
+    absentCount++;
+    if (cam) {
+      const s = cam.search;
+      if (s.streak === 0) s.firstAbsentT = tCapture;
+      s.streak++;
+      if (s.active && s.arriveT !== null && tCapture >= s.arriveT) nextView(s); // looked here: nothing
+    }
+    return true;
+  }
+
+  /** A slow answer that found a target (delivered to the world): the search is over. */
+  function slowFound(m) {
+    if (!cam) return;
+    const s = cam.search;
+    s.streak = 0; s.firstAbsentT = null; s.lastFound = { x: m.x, y: m.y };
+    if (s.active) { s.active = false; s.goal = null; s.queue = []; world.setGoal?.(null); }
+  }
+
+  function searchOpts(cc) {
+    const v = cc?.search;
+    return v ? { ...SEARCH_DEFAULTS, ...(typeof v === 'object' ? v : {}) } : null;
+  }
+
+  /** Camera-sized views covering the world, nearest-first from `from`, then `from` itself first. */
+  function searchViews(cc, so, from) {
+    const W = cc.widthPx / 32, H = cc.heightPx / 32;
+    const { width: WW, height: WH } = cfg.world;
+    const axis = (L, w) => {
+      const n = Math.max(1, Math.ceil((L - w * so.overlap) / (w * (1 - so.overlap))));
+      return n === 1 ? [L / 2] : Array.from({ length: n }, (_, i) => w / 2 + (i * (L - w)) / (n - 1));
+    };
+    let left = [];
+    for (const y of axis(WH, H)) for (const x of axis(WW, W)) left.push({ x, y });
+    const out = from ? [{ ...from }] : [];
+    let at = from ?? { x: WW / 2, y: WH / 2 };
+    while (left.length) {
+      let bi = 0;
+      for (let i = 1; i < left.length; i++) if (Math.hypot(left[i].x - at.x, left[i].y - at.y) < Math.hypot(left[bi].x - at.x, left[bi].y - at.y)) bi = i;
+      at = left.splice(bi, 1)[0];
+      out.push(at);
+    }
+    return out;
+  }
+
+  function nextView(s) {
+    const cc = cameraConfig();
+    if (!s.queue.length) s.queue = searchViews(cc, searchOpts(cc), null);
+    s.goal = s.queue.shift();
+    s.arriveT = null;
+    s.views++;
+    world.setGoal?.(s.goal);
+  }
+
+  /** Moving camera, search: start a search once the target is lost; track arrival at each view. */
+  function searchStep(cc, t) {
+    const so = searchOpts(cc);
+    const s = cam.search;
+    if (!so || !cfg.live.absentVotes || typeof world.setGoal !== 'function') {
+      if (s.active) { s.active = false; world.setGoal?.(null); }
+      return;
+    }
+    if (s.active) s.ms += s.lastT === null ? 0 : t - s.lastT;
+    s.lastT = t;
+    if (!s.active && s.streak >= so.lostAfter && s.firstAbsentT !== null && t - s.firstAbsentT >= so.lostMs) {
+      s.active = true; s.losses++;
+      s.queue = searchViews(cc, so, s.lastFound);
+      nextView(s);
+    }
+    if (!s.active || !last.estOrigin) return;
+    const here = { x: last.estOrigin.x + cam.half.x, y: last.estOrigin.y + cam.half.y };
+    if (s.arriveT === null && Math.hypot(here.x - s.goal.x, here.y - s.goal.y) <= so.arriveM) s.arriveT = t;
+    if (s.arriveT !== null && t - s.arriveT >= so.dwellMs) nextView(s);
+  }
+
   /** Moving camera, holdUntilIdentified: keep still while identity can't tell the tracks apart. */
   function holdIfAmbiguous(cc, p, t) {
     if (typeof world.setHold !== 'function') return;
@@ -274,7 +381,7 @@ export function createLiveDriver({
     let want = false;
     if (cc && h && id) {
       const maxMs = (typeof h === 'object' && h.maxMs) || 10000;
-      want = id.stats().target === null && id.tracks().length > 1 && cam.heldMs < maxMs;
+      want = !cam.search.active && id.stats().target === null && id.tracks().length > 1 && cam.heldMs < maxMs;
     }
     if (want) cam.heldMs += cam.lastHoldT === null ? 0 : t - cam.lastHoldT;
     cam.lastHoldT = want ? t : null;
@@ -356,6 +463,7 @@ export function createLiveDriver({
       push(cam.err, Math.hypot(estOrigin.x - trueOrigin.x, estOrigin.y - trueOrigin.y));
       last.estOrigin = { ...estOrigin };
     }
+    if (cam) searchStep(cc, t);
     if (cam) holdIfAmbiguous(cc, p, t);
 
     if (due.slow) {
@@ -369,6 +477,7 @@ export function createLiveDriver({
         flying.delete(key);
         if (!r || stopped || ep !== epoch) return;
         if (r.ok && !r.skipped) last.remote = { tCapture: r.tCapture, dets: r.dets.map((d) => ({ ...d })) };
+        if (r.ok && !r.skipped && !r.det) slowAbsent(r.tCapture); // looked, found nothing
         if (!r.det) return;
         // A moving camera's answer is in that frame's meters: to the world by its pose.
         const w = (q) => (cc && cam ? toWorld(r.tCapture, q) : q);
@@ -424,13 +533,16 @@ export function createLiveDriver({
         poseErrM: { p50: pct(cam.err, 0.5), p95: pct(cam.err, 0.95), max: cam.err.length ? Math.max(...cam.err) : null },
         map: checks?.map?.stats ? checks.map.stats() : null,
         heldMs: cam.heldMs,
+        search: { losses: cam.search.losses, ms: cam.search.ms, views: cam.search.views, active: cam.search.active },
       } : null,
+      absentAnswers: absentCount,
       lastError: lastInjectError ?? null,
     };
   }
 
   return {
     tick,
+    slowAbsent,
     health: () => client.health(),
     stats,
     lastFrame() {
@@ -451,6 +563,7 @@ export function createLiveDriver({
     stop() {
       stopped = true;
       if (cam?.holding) world.setHold?.(false);
+      if (cam?.search.active) world.setGoal?.(null);
       dropChecks();
       client.abortAll();
       flying.clear();

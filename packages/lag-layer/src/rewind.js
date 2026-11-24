@@ -135,6 +135,12 @@ export function createRewind(getConfig) {
       cur = k;
     },
     estimate(nowMs) {
+      const mc = getConfig().estimators.maxCoastMs;
+      if (mc != null && cur.ready && nowMs - cur.t > mc) {
+        // Lost: stop where the motion model was maxCoastMs after the newest capture.
+        const p = peekKF(cur, cur.t + mc, q());
+        return { ...p, vx: 0, vy: 0, sigma: peekKF(cur, nowMs, q()).sigma };
+      }
       return peekKF(cur, nowMs, q());
     },
     // gated = measurements currently rejected, using each one's LATEST decision (a

@@ -312,7 +312,22 @@ The fix is to not move on a guess. With `camera.holdUntilIdentified: true`, the 
 
 The hold lasts 1.6-4.4 s on the twin seeds. Its remaining 13.5 s are seeds 6 and 8, which fail the same way with the fixed camera, so they are identity's problem, not the camera's. The moving square's rescue is not the hold. On that seed the tracker never saw two tracks, so the robot never held, and the run only changed by chance.
 
-**Still open: a target that outruns the window.** In the GDINO profile the target moves at 2.5 m/s and leaves the 6 m-tall window in about a second, before the hold can matter (it lasts 370 ms on seed 4). The robot follows the twin until the ball happens to cross the window again, 16 s later. Recovering needs two things the layer doesn't have. "No target in this frame" has to count as an answer, not a miss, since it says the track being followed isn't the target. And the robot needs a search behaviour. On the moving-square trace the estimate also coasts at constant velocity for 56 s with no readings, out past the edge of the world.
+**A target that outruns the window.** In the GDINO profile the target moves at 2.5 m/s and leaves the 6 m-tall window in about a second, before the hold can matter (it lasts 370 ms on seed 4). The robot then followed the twin until the ball happened to cross the window again, 16 s later. Three opt-in pieces fix it:
+
+- **"Not in this frame" is an answer** (`live.absentVotes`). A late answer that found nothing votes *against* every identity track that was inside that frame at its capture time. That is a remote reply with no detection at `minScore`, or `driver.slowAbsent(tCapture)` from an injected sensor. A track at -1.5 votes or less is known not to be the target, and the detector never falls back to it. Two net answers are needed, because a model sometimes says "nothing" when the target is there. At -0.5, one false "nothing" at start-up muted the real ball (3.3 -> 6.7 cm on one seed).
+- **Search** (`camera.search`). Two "nothing" answers in a row, at least 1 s apart, with nothing found in between, mean the target is lost. The robot then stops chasing the estimate and drives the camera through views: first where the target was last reported, then camera-sized views over the world, nearest first. It leaves a view once an answer about a frame taken there found nothing. Any answer that finds something ends the search.
+- **Stop coasting** (`estimators.maxCoastMs: 1000`). With no reading for 1 s, the estimate stays where the motion model put it and its velocity goes to zero, instead of flying off at the last velocity.
+
+The bench's slow sensor now also says "nothing" about a frame where it didn't answer. That covers the ball out of view, and its random misses, read the harsh way: as false "nothing here" answers. Moving camera + registration + hold, seeds 1-10:
+
+| Time >1 m off | Hold only | + absent votes | + search | + maxCoastMs (all) | Fixed camera |
+|---|---|---|---|---|---|
+| GDINO, twin | 35.2 s | 40.6 s | **3.9 s** | 3.9 s | 0.1 s |
+| VLM, twin | 13.5 s | 12.4 s | 10.0 s | 10.4 s | 13.1 s |
+| VLM, moving square | 0.5 s | | | 0.5 s | 0.2 s |
+| VLM / GDINO, no decoy | 0 / 0 s | | | 0 / 0 s, identical per seed | 0 / 0 s |
+
+(The absent-vote columns used a -0.5 threshold; the "all" column uses the -1.5 default.) Absent votes alone make the GDINO twin worse. They take the twin away from the detector, but nothing brings the ball back into view. They only pay off with the search. On GDINO seed 4 the search lasts 1.3 s and needs one view, where the ball was last reported, against 16 s lost before. On the VLM twin it also rescues part of seed 8. The coasting limit barely moves these numbers, because the search already decides where the robot goes, but a lost estimate no longer leaves the world. Still open: the VLM twin's seeds 6 and 8 fail with the fixed camera too (identity at start-up), and the moving square's seed 8 (55 cm) is not understood yet: the robot never holds there, so the tracker never sees two tracks at once.
 
 `node scripts/perception-bench.mjs --patch '{"live":{"sceneryMap":true,"localAppearance":true,"localIdentity":true,"camera":{"mode":"robot","odometry":{"scale":0.03,"walkM2PerM":0.0004,"jitterM":0.01},"register":{"radiusPx":3}}},"estimators":{"localCheck":null}}'` reproduces the registered row. The bench prints a camera table (pose error, time the ball was in view).
 

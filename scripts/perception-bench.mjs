@@ -75,6 +75,9 @@ export const PROFILES = {
  */
 function createSlowSensor(seed, p, decoyAt = null, twinRate = 0, camera = null) {
   const rng = streamFor(seed, 'perception-bench:slow');
+  // "Nothing found" answers (moving camera only) draw their lag from their own stream, so
+  // turning them on leaves every other answer exactly as it was.
+  const rngAbsent = streamFor(seed, 'perception-bench:slow:absent');
   const lay = sceneLayout(seed).distractors;
   const pales = lay.filter((d) => d.kind === 'pale');
   const squares = lay.filter((d) => d.kind === 'square');
@@ -111,12 +114,18 @@ function createSlowSensor(seed, p, decoyAt = null, twinRate = 0, camera = null) 
         if (a) {
           const lag = Math.max(TICK_MS, Math.round(p.latencyMs + rng.normal(0, p.jitterMs)));
           pending.push({ tCapture: t, at: t + lag, ...(f ? { cam: { x: a.x - f.origin.x, y: a.y - f.origin.y } } : a) });
+        } else if (f) {
+          // The model looked and found nothing: the ball out of view, or a miss (a false
+          // "nothing here", the harsh reading of p.miss). The driver may use it (absentVotes).
+          const lag = Math.max(TICK_MS, Math.round(p.latencyMs + rngAbsent.normal(0, p.jitterMs)));
+          pending.push({ tCapture: t, at: t + lag, absent: true });
         }
       }
       // world.inject delivers on the NEXT step, so inject on the tick just before arrival.
       for (let i = pending.length - 1; i >= 0; i--) {
         const m = pending[i];
         if (t + TICK_MS >= m.at) {
+          if (m.absent) { if (camera.slowAbsent?.(m.tCapture)) stats.absent = (stats.absent ?? 0) + 1; pending.splice(i, 1); continue; }
           const q = m.cam ? camera.cameraToWorld(m.tCapture, m.cam) : m;
           if (q) { world.inject({ sensor: 'slow', tCapture: m.tCapture, x: q.x, y: q.y, sigma }); stats.answered++; }
           pending.splice(i, 1);

@@ -238,24 +238,26 @@ export function detectWithScenery(frame, map, {
     chosen = identity.pick();
     if (chosen !== null) best = chosen >= 0 ? cands[chosen] : null;
   }
+  // With no opinion, the usual rule, minus any track identity knows is not the target.
+  const ok = (b) => !identity || !identity.rejected(cands.indexOf(b));
   if (chosen !== null) {
     // the identity tracker decided
   } else if (okHint) {
     let bestD = Infinity;
-    for (const b of cands) {
+    for (const b of cands.filter(ok)) {
       const dd = Math.hypot(b.cx / ppm - hint.x, b.cy / ppm - hint.y);
       if (dd <= gateM && dd < bestD) { bestD = dd; best = b; }
     }
     if (!best && o.reacquireFrac > 0) {
       // Scenery is filtered out, so a strong foreground blob is the ball even far from a
       // stale hint: re-acquire it instead of coasting blind.
-      for (const b of cands) {
+      for (const b of cands.filter(ok)) {
         const f = b.fgArea ?? b.area;
         if (f >= o.reacquireFrac * ballArea && (!best || f > (best.fgArea ?? best.area))) best = b;
       }
     }
   } else {
-    for (const b of cands) if (!best || b.compact > best.compact) best = b;
+    for (const b of cands.filter(ok)) if (!best || b.compact > best.compact) best = b;
   }
 
   const keep = [];
