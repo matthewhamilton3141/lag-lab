@@ -204,6 +204,8 @@ export function runPerceptionBench({ profile = 'vlm', seed = 1, seconds = 60, pa
     lockTotalS: eps.reduce((a, b) => a + b, 0),
     lockMedS: median(eps),
     lockMaxS: eps.length ? Math.max(...eps) : 0,
+    // when the local detector was >1 m off: first and last such reading, s
+    badSpanS: (() => { const b = seen.filter(([, e]) => e > OUT_M); return b.length ? [b[0][0] / 1000, b.at(-1)[0] / 1000] : null; })(),
     detOutliers: st.local.outliers, detHits: st.local.hits, detFrames: st.local.frames,
     slow: { ...slow.stats },
     wallMs,

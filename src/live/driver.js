@@ -30,6 +30,10 @@
 //     another dark blob is split at its highlight (appearance.js).
 //   Both on: the scenery map finds the moving blobs, the appearance check judges them.
 //   Static scenery is the scenery map's job, moving decoys the appearance check's.
+//   config.live.localIdentity: true | options over IDENTITY_DEFAULTS (with sceneryMap only)
+//     every candidate is tracked, each late (slow) answer votes for the track that was
+//     there at its capture time, and the most-voted track is the reading (identity.js).
+//     For a moving decoy that looks just like the target.
 
 import { TICK_MS } from '../contracts.js';
 import { LIVE_DEFAULTS } from './protocol.js';
@@ -38,6 +42,7 @@ import { renderFrame as defaultRender } from './scene.js';
 import { detectLocal as defaultDetect } from './localDetector.js';
 import { createSceneryMap, detectWithScenery } from './sceneryMap.js';
 import { createAppearanceDetector, createAppearanceJudge } from './appearance.js';
+import { createIdentityTracker } from './identity.js';
 import { encodeGrayPng } from './png.js';
 import { createRemoteClient, pct } from './remoteClient.js';
 
@@ -85,22 +90,40 @@ export function createLiveDriver({
     remoteErr = [];
     remoteLag = [];          // world ms from capture to arrival (tArrive - tCapture)
     lastLocalHit = null;
+    checks?.untap?.();
     checks = null;           // perception-side checks (localChecks), built on first use
   }
   resetState();
 
   /** The perception-side checks for the current options, or null when none is on. */
   function localChecks() {
-    const { sceneryMap, scenery: sceneryOpts, localAppearance: app } = cfg.live;
-    if ((!sceneryMap && !app) || detectLocal !== defaultDetect) { checks = null; return null; }
-    const key = JSON.stringify([Boolean(sceneryMap), sceneryOpts ?? {}, app ?? false]);
+    const { sceneryMap, scenery: sceneryOpts, localAppearance: app, localIdentity: idn } = cfg.live;
+    if ((!sceneryMap && !app) || detectLocal !== defaultDetect) { dropChecks(); return null; }
+    const key = JSON.stringify([Boolean(sceneryMap), sceneryOpts ?? {}, app ?? false, idn ?? false, cfg.estimators?.maxSpeedMps ?? null]);
     if (checks?.key !== key) {
+      dropChecks();
       const appOpts = typeof app === 'object' && app ? app : {};
       checks = sceneryMap
-        ? { key, map: createSceneryMap(sceneryOpts ?? {}), judge: app ? createAppearanceJudge(appOpts) : null }
+        ? { key, map: createSceneryMap(sceneryOpts ?? {}), judge: app ? createAppearanceJudge(appOpts) : null, identity: null }
         : { key, appearance: createAppearanceDetector(appOpts) };
+      if (sceneryMap && idn) {
+        const id = createIdentityTracker({
+          ...(cfg.estimators?.maxSpeedMps > 0 ? { maxSpeedMps: cfg.estimators.maxSpeedMps } : {}),
+          ...(typeof idn === 'object' ? idn : {}),
+        });
+        checks.identity = id;
+        // Late answers vote as they reach the estimators, whoever injected them.
+        if (typeof world.tap === 'function') {
+          checks.untap = world.tap({ onDeliver(m) { if (m.sensor === 'slow') id.vote(m.tCapture, m.x, m.y); } });
+        }
+      }
     }
     return checks;
+  }
+
+  function dropChecks() {
+    checks?.untap?.();
+    checks = null;
   }
 
   function readConfig() {
@@ -193,7 +216,7 @@ export function createLiveDriver({
       try {
         const opts = { hint, threshold: cfg.live.localThreshold, gateM: cfg.live.localGateM };
         const c = localChecks();
-        if (c?.map) det = detectWithScenery(frame, c.map, { ...opts, tMs: t, judge: c.judge });
+        if (c?.map) det = detectWithScenery(frame, c.map, { ...opts, tMs: t, judge: c.judge, identity: c.identity });
         else if (c) det = c.appearance.detect(frame, opts);
         else det = detectLocal(frame, opts);
       } catch (err) {
@@ -254,6 +277,7 @@ export function createLiveDriver({
         errM: errSummary(localStats.err),
         outliers: localStats.outliers,
         appearance: checks?.appearance ? checks.appearance.stats() : null,
+        identity: checks?.identity ? checks.identity.stats() : null,
       },
       lastError: lastInjectError ?? null,
     };
@@ -276,6 +300,7 @@ export function createLiveDriver({
     },
     stop() {
       stopped = true;
+      dropChecks();
       client.abortAll();
       flying.clear();
       held = [];

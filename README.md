@@ -176,7 +176,7 @@ The remaining 2.6 s were not the detector, which had zero bad readings there. On
 
 Still open:
 
-- The twin. An identical moving decoy fools every per-frame check. Motion consistency (track continuity) does best (15.5 s), so that is the next piece.
+- The twin. An identical moving decoy fools every per-frame check. Motion consistency (track continuity) does best (15.5 s), so that is the next piece. (Done since: see "Which ball? Identity from late answers" below; 13.1 s, all of it start-up.)
 - A moving camera, for the scenery map.
 - An object that is still when the map starts is learned as scenery, and for its first ~0.8 s of moving it isn't judged.
 
@@ -212,5 +212,41 @@ Caveats: the "truth" is the GPU's own offline track, the clips are 4.6 s and 12.
 | 30 GDINO recordings (replay, old detector with lock-ons) | 15.2 cm | **20.3 cm** |
 
 It learns how noisy a detector is *when it is right*. A detector that also locks onto decoys is then trusted more while it drags the filter, so learning makes things worse. A tail test (a gaussian's 90th percentile is 1.82x its median; `tailRatio`) can't rescue it, because the referee's own mistakes make heavy tails too. A VLM's bad answers do, and so does the GPU jumping to a parked car on `drift`. With the test on, the `drift` win was gone and the replay was still worse (18.7 cm). So the order matters: first make the fast detector check itself (perception), then learning its sigma is safe and worth up to a third of the error on clean real footage. It stays off by default.
+
+### Which ball? Identity from late answers
+
+The twin defeats every per-frame check, because in any single frame it *is* the ball. What tells them apart is history, and the slow sensor has the history. It is late, but it is usually right about *which* object is the target. The fast detector is on time but has no idea which of two balls it wants.
+
+`live.localIdentity` (opt-in, with `live.sceneryMap`; `src/live/identity.js`) splits the work that way:
+
+- **Tracks.** The fast side keeps a track of every candidate the perception checks pass, with nearest-neighbour association and a constant-velocity prediction, and remembers each track's path for 5 s.
+- **Votes, at capture time.** When a GPU answer arrives, it is matched to where each track *was* at the answer's capture time, not where it is now. The nearest track within 0.6 m gets a vote, unless the runner-up was nearly as close. A 1.2 s-old answer about the target matches the target's old position, even if the twin is standing there now.
+- **The most-voted track is the reading**, wherever it is. The estimate no longer chooses (the hint is only used before there are two votes), so a fooled estimate can't steer the detector onto the decoy. Votes decay with a 30 s half-life, so one wrong answer can't flip it, and an early wrong identity gets outvoted.
+- **Encounters.** When two tracks touch (within one ball width), the tracker can't be sure it kept them apart, so their votes are averaged. The next answers after they part settle it. A target that is hidden gives no reading, rather than the other blob, and its votes pass to a new track that starts where it could have gone.
+
+Results, time more than 1 m off, seeds 1-10, with scenery map and appearance on:
+
+| | Cross-check on | `localCheck: null` |
+|---|---|---|
+| twin, before | 45.6 s | 277.2 s (5 seeds follow the twin for the whole run) |
+| twin, + identity | **14.6 s** | **13.1 s** |
+| none / nohighlight / movingsquare, GDINO profile | unchanged | unchanged |
+
+All of the remaining 13.1 s is start-up. Before the first two answers arrive (about 2.4 s), nothing can tell the balls apart. On 4 of the 10 seeds the start-up guess is the twin, and the votes move it to the target by 3.6-7.2 s. Not guessing (`waitIfSeveral`) was worse, 19.5 s, because the estimator then has nothing at all until the votes come.
+
+On real footage, with the same tracker and distances scaled to the object's width:
+
+| | Fast readings | Off by >2 widths | Error p50 | Adaptive | Adaptive, sigma learned |
+|---|---|---|---|---|---|
+| `juggle`, bright detector | 307 of 310 | 37 | 15.6 cm | 20.9 cm | 22.7 cm |
+| `juggle`, + identity | 178 of 310 | **1** | **6.2 cm** | 18.8 cm | **17.6 cm** |
+| `drift`, red detector | 105 of 115 | 0 | 3.5 cm | 9.8 cm | 6.2 cm |
+| `drift`, + identity | 111 of 115 | 0 | 3.5 cm | 10.7 cm | 5.9 cm |
+
+The detector on `juggle` stops jumping to the shoes: 1 bad reading instead of 37. It reports less often, because whenever the ball's track is lost it says nothing. And it confirms the sigma lesson: once the detector checks itself, learning its sigma helps on `juggle` too (18.8 -> 17.6 cm) instead of hurting. Newest arrival is still best on `juggle` (16.4 cm), because a juggled ball is not predictable over the GPU's delay. On `drift`, which has no moving decoys, identity changes nothing that matters.
+
+What makes this general: it needs only candidates with a time stamp from the fast side, and answers with a capture time from the slow side. Identity comes from the slow sensor, geometry from the fast one, and the two meet in the past, at the capture time, which is the same move the estimators make with rewind and replay.
+
+Live with the real VLM (5 runs on the GPU box, `data/recordings/vlm/identity/`, scenery map + appearance + identity, `localCheck: null`), adaptive was 4.7 / 4.2 / 1.7 / 5.7 / 1.7 cm, against 4.7 / 4.2 / 1.8 / 5.7 / 1.8 without identity, with 0 local outliers. The live scene has no twin, so this shows no regression with a real VLM's votes, not the gain.
 
 Other clips: `node scripts/make-clip.mjs` renders the before/after clips of the simulated scene (`node scripts/sim-recordings.mjs` first, for the two simulated ones). `docs/prior-art.md` is a sourced brief on what these techniques are called in tracking, robotics and games.

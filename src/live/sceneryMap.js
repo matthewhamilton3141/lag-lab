@@ -134,6 +134,9 @@ export function createSceneryMap(opts = {}) {
  * @param {{hint?:{x:number,y:number}|null, threshold?:number, gateM?:number, tMs?:number, judge?:object|null,
  *          radiusM?:number, minAreaRatio?:number, maxAreaRatio?:number}} [opts]
  *   judge: an appearance judge (appearance.js createAppearanceJudge), or null for none.
+ *   identity: a track identity tracker (identity.js createIdentityTracker), or null. With
+ *     one, every candidate is tracked and, once late answers have voted, the target track's
+ *     candidate is the reading (or none), not the one nearest the hint.
  * @returns {{x:number, y:number}|null}  meters
  */
 export function detectWithScenery(frame, map, {
@@ -142,6 +145,7 @@ export function detectWithScenery(frame, map, {
   gateM = 3,
   tMs = 0,
   judge = null,
+  identity = null,
   radiusM = SCENE.target.radiusM,
   minAreaRatio = 0.4,
   maxAreaRatio = 2.5,
@@ -216,7 +220,15 @@ export function detectWithScenery(frame, map, {
   }
 
   let best = null;
-  if (okHint) {
+  let chosen = null;
+  if (identity) {
+    identity.update(tMs, cands.map((b) => ({ x: b.cx / ppm, y: b.cy / ppm })));
+    chosen = identity.pick();
+    if (chosen !== null) best = chosen >= 0 ? cands[chosen] : null;
+  }
+  if (chosen !== null) {
+    // the identity tracker decided
+  } else if (okHint) {
     let bestD = Infinity;
     for (const b of cands) {
       const dd = Math.hypot(b.cx / ppm - hint.x, b.cy / ppm - hint.y);

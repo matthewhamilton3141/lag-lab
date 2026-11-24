@@ -185,6 +185,9 @@ export const DEFAULTS = {
     // sceneryMap (absent = false): the local detector learns a background from its own
     // frames and ignores dark blobs that never move (src/live/sceneryMap.js; tuning in
     // live.scenery, defaults in SCENERY_DEFAULTS there).
+    // localIdentity (absent = false; true or options over IDENTITY_DEFAULTS, with sceneryMap):
+    // track every candidate and let each slow answer vote, at its capture time, for which
+    // track is the target (src/live/identity.js). For moving decoys that look like the target.
   },
 };
 
