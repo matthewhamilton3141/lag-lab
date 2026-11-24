@@ -67,3 +67,16 @@ test('perception bench, moving camera with odometry drift: registration keeps th
   assert.ok(b.camera.poseErrM.p95 < 0.03, `registered: ${b.camera.poseErrM.p95}`);
   assert.ok(b.adaptive < 0.08 && b.out === 0, JSON.stringify({ adaptive: b.adaptive, out: b.out }));
 });
+
+test('moving camera with a twin: holding until identity is settled keeps the ball in view', () => {
+  // Seed 4: at t=0 the window holds the ball and the twin, and the first pick is the twin.
+  // Chasing it takes the ball out of view before any late answer can vote (README).
+  const camera = { mode: 'robot', odometry: { scale: 0.03, walkM2PerM: 0.0004, jitterM: 0.01 }, register: { radiusPx: 3 } };
+  const live = { sceneryMap: true, localAppearance: true, localIdentity: true };
+  const run = (extra) => runPerceptionBench({ seed: 4, seconds: 10, stress: ['twin'], patch: { live: { ...live, camera: { ...camera, ...extra } }, estimators: { localCheck: null } } });
+  const chase = run({});
+  const hold = run({ holdUntilIdentified: true });
+  assert.ok(chase.camera.inView < 0.1 && chase.adaptive > 3, JSON.stringify({ inView: chase.camera.inView, adaptive: chase.adaptive }));
+  assert.ok(hold.camera.heldMs > 1000, `held ${hold.camera.heldMs} ms`);
+  assert.ok(hold.camera.inView > 0.9 && hold.adaptive < 0.15, JSON.stringify({ inView: hold.camera.inView, adaptive: hold.adaptive }));
+});

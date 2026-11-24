@@ -49,6 +49,10 @@
 //   answer is in the frame it was about, so it goes to the world through the pose at its
 //   CAPTURE time (convertAt 'capture', the default); 'arrival' uses the pose when it
 //   arrives instead, which is the bug that shows why.
+//   holdUntilIdentified: { maxMs } (opt-in, needs localIdentity): while identity has no
+//   target yet and sees more than one candidate track, the robot stays put (world.setHold),
+//   so a start-up guess can't drive the real target out of view before the late answers
+//   have voted. At most maxMs (default 10000) of holding in all.
 
 import { TICK_MS } from '../contracts.js';
 import { LIVE_DEFAULTS } from './protocol.js';
@@ -121,7 +125,7 @@ export function createLiveDriver({
   const CAMERA_DEFAULTS = {
     mode: 'fixed', widthPx: 320, heightPx: 192,
     odometry: { scale: 0, walkM2PerM: 0, jitterM: 0 },
-    register: null, worldMap: true, convertAt: 'capture',
+    register: null, worldMap: true, convertAt: 'capture', holdUntilIdentified: null,
   };
   /** live.camera with defaults, or null for the fixed camera. */
   function cameraConfig() {
@@ -142,6 +146,7 @@ export function createLiveDriver({
         corr: { x: 0, y: 0 },                   // registration's correction on top of odometry
         poses: createPoseHistory({ historyMs: 30000 }),
         err: [], regShift: [], frames: 0,
+        heldMs: 0, holding: false, lastHoldT: null, // holdUntilIdentified
       };
     }
     const o = cc.odometry;
@@ -261,6 +266,21 @@ export function createLiveDriver({
     held = keep;
   }
 
+  /** Moving camera, holdUntilIdentified: keep still while identity can't tell the tracks apart. */
+  function holdIfAmbiguous(cc, p, t) {
+    if (typeof world.setHold !== 'function') return;
+    const h = cc.holdUntilIdentified;
+    const id = checks?.identity;
+    let want = false;
+    if (cc && h && id) {
+      const maxMs = (typeof h === 'object' && h.maxMs) || 10000;
+      want = id.stats().target === null && id.tracks().length > 1 && cam.heldMs < maxMs;
+    }
+    if (want) cam.heldMs += cam.lastHoldT === null ? 0 : t - cam.lastHoldT;
+    cam.lastHoldT = want ? t : null;
+    if (want !== cam.holding) { cam.holding = want; world.setHold(want); }
+  }
+
   function capture(p, t) {
     const live = (name) => cfg.sensors[name]?.source === 'live';
     const due = {};
@@ -336,6 +356,7 @@ export function createLiveDriver({
       push(cam.err, Math.hypot(estOrigin.x - trueOrigin.x, estOrigin.y - trueOrigin.y));
       last.estOrigin = { ...estOrigin };
     }
+    if (cam) holdIfAmbiguous(cc, p, t);
 
     if (due.slow) {
       const ep = epoch;
@@ -402,6 +423,7 @@ export function createLiveDriver({
         frames: cam.frames,
         poseErrM: { p50: pct(cam.err, 0.5), p95: pct(cam.err, 0.95), max: cam.err.length ? Math.max(...cam.err) : null },
         map: checks?.map?.stats ? checks.map.stats() : null,
+        heldMs: cam.heldMs,
       } : null,
       lastError: lastInjectError ?? null,
     };
@@ -428,6 +450,7 @@ export function createLiveDriver({
     cameraFrame: () => (cam && last.origin ? { t: last.t, origin: { ...last.origin }, estOrigin: last.estOrigin ? { ...last.estOrigin } : null, width: last.frame.width, height: last.frame.height } : null),
     stop() {
       stopped = true;
+      if (cam?.holding) world.setHold?.(false);
       dropChecks();
       client.abortAll();
       flying.clear();

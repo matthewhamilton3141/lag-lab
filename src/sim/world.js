@@ -32,9 +32,11 @@ export function createWorld(patch) {
 
   let t, target, sensors, estimators, robots, inFlight, recent, trail, injected;
   let ids, winQ, winHead, winSum, winCount, series, lastErr, lastChase, lastEst;
+  let hold = false;       // setHold(): robots stay put (the live driver's moving camera)
 
   function build() {
     t = 0;
+    hold = false;
     const seed = config.seed;
     target = createTarget(getConfig, streamFor(seed, 'target'));
     ids = { value: 0 };
@@ -99,7 +101,7 @@ export function createWorld(patch) {
     for (const id of ESTIMATOR_IDS) {
       const est = estimators[id].estimate(t);
       lastEst[id] = est;
-      robots[id].step(TICK_MS, est);
+      robots[id].step(TICK_MS, hold ? null : est);
       const e = est ? dist(est, truth) : null;
       lastErr[id] = e;
       lastChase[id] = dist(robots[id].state(), truth);
@@ -237,6 +239,14 @@ export function createWorld(patch) {
      * t, truth now, the active estimator's estimate (or null), the active estimator's robot
      * (true pose: a camera riding on it, see live.camera) and a config copy.
      */
+    /**
+     * Hold every robot where it is (true) or let them chase their estimates again (false).
+     * The estimators are not affected. Not part of the UI contract: the live driver uses it
+     * to keep a moving camera still while the target's identity is unsettled.
+     */
+    setHold(flag) {
+      hold = Boolean(flag);
+    },
     peek() {
       const est = lastEst[config.active] ?? null;
       const robot = robots[config.active]?.state() ?? null;
