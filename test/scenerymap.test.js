@@ -44,10 +44,10 @@ test('findBlobs: the optional background only adds fgArea and its centroid', () 
   const small = downsample2x(renderFrame({ seed: SEED, t: 0, x: 3, y: 3 }));
   const plain = findBlobs(small, 80);
   assert.ok(plain.every((b) => !('fgArea' in b)));
-  const same = findBlobs(small, 80, Float32Array.from(small.data), 45); // background = this frame
+  const same = findBlobs(small, 80, { bg: Float32Array.from(small.data), fgDelta: 45 }); // background = this frame
   assert.deepEqual(same.map(({ fgArea, fgcx, fgcy, ...b }) => b), plain);
   assert.ok(same.every((b) => b.fgArea === 0 && Number.isNaN(b.fgcx)));
-  const white = findBlobs(small, 80, new Float32Array(small.data.length).fill(255), 45); // all of it new
+  const white = findBlobs(small, 80, { bg: new Float32Array(small.data.length).fill(255), fgDelta: 45 }); // all of it new
   white.forEach((b, i) => {
     assert.equal(b.fgArea, b.area);
     assert.ok(Math.abs(b.fgcx - plain[i].cx) < 1e-9 && Math.abs(b.fgcy - plain[i].cy) < 1e-9);

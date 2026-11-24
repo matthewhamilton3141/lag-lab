@@ -49,6 +49,8 @@ export const SCENERY_DEFAULTS = {
                      // compactness on the 2x frame: the ball 0.75-0.76 (its highlight and pale rim
                      // are not dark), a square 0.67.
   stride: 3,         // update 1 row in `stride` per frame, interleaved (cost / stride; the rates allow it)
+  movingFrac: 0.8,   // with live.localAppearance: only a blob at least this fraction foreground
+                     // (wholly moving) is judged by its appearance; less is the ball on scenery
   reacquireFrac: 0.5, // nothing inside the gate: take the blob with the most foreground anywhere,
                       // if it has at least this x ball area of it (0 = off, keep the gate)
 };
@@ -129,8 +131,9 @@ export function createSceneryMap(opts = {}) {
  * teaches the map this frame afterwards. The very first frame only seeds the map (null).
  * @param {{width:number, height:number, data:Uint8Array}} frame
  * @param {ReturnType<typeof createSceneryMap>} map
- * @param {{hint?:{x:number,y:number}|null, threshold?:number, gateM?:number, tMs?:number,
+ * @param {{hint?:{x:number,y:number}|null, threshold?:number, gateM?:number, tMs?:number, judge?:object|null,
  *          radiusM?:number, minAreaRatio?:number, maxAreaRatio?:number}} [opts]
+ *   judge: an appearance judge (appearance.js createAppearanceJudge), or null for none.
  * @returns {{x:number, y:number}|null}  meters
  */
 export function detectWithScenery(frame, map, {
@@ -138,6 +141,7 @@ export function detectWithScenery(frame, map, {
   threshold = 80,
   gateM = 3,
   tMs = 0,
+  judge = null,
   radiusM = SCENE.target.radiusM,
   minAreaRatio = 0.4,
   maxAreaRatio = 2.5,
@@ -163,6 +167,8 @@ export function detectWithScenery(frame, map, {
   }
   const okHint = hint && Number.isFinite(hint.x) && Number.isFinite(hint.y);
 
+  const labelsOut = judge ? {} : null;     // gets the label image, for the appearance judge
+  const geo = { ballArea, radiusPx: radiusM * ppm };
   let cands;
   if (o.mode === 'subtract') {
     // The foreground mask as an image: 0 = foreground, so "darker than 1" picks it.
@@ -172,8 +178,9 @@ export function detectWithScenery(frame, map, {
       .filter((b) => b.area >= minAreaRatio * ballArea && b.area <= maxAreaRatio * ballArea);
   } else {
     cands = [];
-    for (const b of findBlobs(small, threshold, bgImg.data, o.deltaGray)) {
+    for (const b of findBlobs(small, threshold, { bg: bgImg.data, fgDelta: o.deltaGray, keep: labelsOut })) {
       if (b.fgArea < o.minFgFrac * ballArea) continue;               // learned scenery
+      if (judge) { const c = judged(b); if (c) cands.push(c); continue; }
       if (b.area > o.splitArea * ballArea) {                          // merged: keep the moving part
         if (b.fgArea < minAreaRatio * ballArea || b.fgArea > maxAreaRatio * ballArea) continue;
         cands.push({ ...b, cx: b.fgcx, cy: b.fgcy });
@@ -181,6 +188,31 @@ export function detectWithScenery(frame, map, {
         cands.push(b);
       }
     }
+  }
+
+  /**
+   * With the appearance check (live.localAppearance): the scenery map separates moving
+   * from static, the appearance judge decides whether a moving blob is the ball.
+   */
+  function judged(b) {
+    if (b.area < minAreaRatio * ballArea) return null;
+    if (b.fgArea > o.splitArea * ballArea) {
+      // The moving part alone is bigger than a ball: the ball touching another MOVING dark
+      // blob, which the background can't separate. Split at the highlight, or drop it.
+      const j = judge.judge(small, b, labelsOut.labels, geo);
+      return j.split && j.score >= judge.opts.minScore ? { ...b, cx: j.cx, cy: j.cy } : null;
+    }
+    if (b.area > o.splitArea * ballArea) {
+      // Partly learned scenery (the ball beside a static square): its moving part, as without the judge.
+      if (b.fgArea < minAreaRatio * ballArea || b.fgArea > maxAreaRatio * ballArea) return null;
+      return { ...b, cx: b.fgcx, cy: b.fgcy };
+    }
+    // Mostly scenery (the ball over a static square, so few of its pixels are darker than
+    // the learned square): the whole blob, as without the judge. Its shape is the square's.
+    if (b.fgArea < o.movingFrac * b.area) return b;
+    // One moving blob: is it ball-like? (a moving dark square isn't)
+    const j = judge.judge(small, b, labelsOut.labels, geo);
+    return j.score >= judge.opts.minScore ? { ...b, cx: j.cx, cy: j.cy } : null;
   }
 
   let best = null;

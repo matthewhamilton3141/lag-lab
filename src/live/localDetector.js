@@ -24,13 +24,15 @@ export function downsample2x({ width, height, data }) {
  * @returns {{area:number, cx:number, cy:number, compact:number, x0:number, y0:number, x1:number, y1:number}[]}
  *   cx, cy: centroid in pixel coordinates (pixel centres at +0.5);
  *   compact: area / area of the smallest centred circle holding the blob (disc ~1, square ~0.64).
- * @param {Float32Array|null} [bg]  optional learned background (same size, see sceneryMap.js).
- *   With it, a blob pixel more than fgDelta darker than bg is foreground, and each blob also
- *   gets fgArea (its foreground pixel count) and fgcx, fgcy (the centroid of those pixels;
- *   NaN when fgArea is 0). Without it, no change.
- * @param {number} [fgDelta]
+ * @param {{bg?:Float32Array|null, fgDelta?:number, keep?:object|null}} [extra]  optional, no change without it:
+ *   bg: a learned background (same size, see sceneryMap.js). A blob pixel more than fgDelta
+ *     darker than bg is foreground, and each blob also gets fgArea (its foreground pixel
+ *     count) and fgcx, fgcy (the centroid of those pixels; NaN when fgArea is 0).
+ *   keep: an object that gets keep.labels, the label image (blob i has label i + 1,
+ *     background -1), and every blob also gets `id` (its label) and `members` (pixel
+ *     indices). For appearance checks (appearance.js).
  */
-export function findBlobs({ width, height, data }, threshold, bg = null, fgDelta = 0) {
+export function findBlobs({ width, height, data }, threshold, { bg = null, fgDelta = 0, keep = null } = {}) {
   const n = width * height;
   const label = new Int32Array(n); // 0 = unvisited, -1 = background
   const stack = new Int32Array(n);
@@ -74,8 +76,10 @@ export function findBlobs({ width, height, data }, threshold, bg = null, fgDelta
     const rmax = Math.sqrt(r2) + 0.5;
     const b = { area, cx: mx + 0.5, cy: my + 0.5, compact: area / (Math.PI * rmax * rmax), x0, y0, x1: x1 + 1, y1: y1 + 1 };
     if (bg) { b.fgArea = fa; b.fgcx = fa ? fx / fa + 0.5 : NaN; b.fgcy = fa ? fy / fa + 0.5 : NaN; }
+    if (keep) { b.id = id; b.members = members; }
     blobs.push(b);
   }
+  if (keep) keep.labels = label;
   return blobs;
 }
 

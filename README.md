@@ -152,4 +152,32 @@ Limits:
 - A new dark object counts as foreground for about 17 s.
 - A ball partly over a square is biased by up to about 0.2 m.
 
+### Harder scenes: which check covers what
+
+All four approaches solve the plain bench, so `--stress` adds scenes that each break one assumption:
+
+- `nohighlight`: dark balls are drawn without their specular spot.
+- `movingsquare`: a dark square wanders at 0.5 m/s.
+- `twin`: a second ball, identical to the target, wanders at 0.5 m/s, and the referee answers on it 10% of the time.
+
+Time more than 1 m off, total over seeds 1-10 (VLM profile):
+
+| Stress | None | Scenery map | Appearance | Blob tracks | Motion | Scenery + appearance | ...and `localCheck: null` |
+|---|---|---|---|---|---|---|---|
+| none | 64.8 s | 0.0 | 0.0 | 0.0 | 0.0 | 0.0 | 0.0 |
+| nohighlight | 57.3 s | 0.0 | 6.2 | 0.0 | 0.0 | 0.0 | 0.0 |
+| movingsquare | 84.4 s | 26.3 | 0.0 | 177.9 | 24.0 | 2.6 | 0.2 |
+| movingsquare + nohighlight | 69.0 s | 18.5 | | | | 2.6 | 0.2 |
+| twin | 103.2 s | 41.7 | 47.3 | 274.2 | 15.5 | 45.6 | |
+
+The scenery map and appearance cover each other: static decoys of any look, and moving decoys that don't look like the ball. Set both `live.sceneryMap` and `live.localAppearance`. The scenery map then finds what moves (`detectWithScenery(..., { judge })`), and the appearance judge decides whether a moving blob is the ball. A ball touching a moving decoy is split at its highlight, or dropped. On the plain bench this scores exactly like the scenery map alone. Blob tracks follows a moving decoy and makes it worse than nothing, so it was not merged.
+
+The remaining 2.6 s were not the detector, which had zero bad readings there. On seed 8 the very first VLM answer, 1.2 s in, lands on a square 8 m away. The default cross-check believes the GPU, so it mutes the correct local detector and coasts for 2.4 s until the next answer. The opt-in `isolate` rules make it worse (`persist` 1.8 s and `auto` 2.4 s even with no stress). With the cross-check off, it drops to 0.2 s, and the GDINO profile improves too (0.8 -> 0.0 s). Once the fast detector checks itself, the estimator's cross-check mostly hurts. It was built for a fast sensor that lies, and now the referee is the one that lies. It stays on by default, because the 30 replay recordings carry the old detector's lock-ons and need it. Live with the real VLM (5 runs, `data/recordings/vlm/scenery-appearance/`, both checks, `localCheck: null`), adaptive was 4.7 / 4.2 / 1.8 / 5.7 / 1.8 cm, the same as the scenery map alone, with 0 s more than 1 m off. Replaying those runs with the cross-check back on changes nothing by more than 0.1 cm. The live scene has no moving decoys, and on these seeds the VLM's early answers weren't far-off decoys, so this shows no regression, not the gain.
+
+Still open:
+
+- The twin. An identical moving decoy fools every per-frame check. Motion consistency (track continuity) does best (15.5 s), so that is the next piece.
+- A moving camera, for the scenery map.
+- An object that is still when the map starts is learned as scenery, and for its first ~0.8 s of moving it isn't judged.
+
 Other clips: `node scripts/make-clip.mjs` renders the before/after clips of the simulated scene (`node scripts/sim-recordings.mjs` first, for the two simulated ones). `docs/prior-art.md` is a sourced brief on what these techniques are called in tracking, robotics and games.

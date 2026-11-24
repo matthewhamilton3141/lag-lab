@@ -29,19 +29,30 @@ export function sceneLayout(seed = 1) {
 
 /**
  * Render one camera frame.
- * @param {{seed?:number, t?:number, x:number, y:number, noise?:boolean}} opts
+ * @param {{seed?:number, t?:number, x:number, y:number, noise?:boolean, highlight?:boolean,
+ *          extras?:{kind:'ball'|'square', x:number, y:number}[]|null}} opts
  *   x, y: the target's true position in meters at the capture instant.
  *   t: capture time in ms; together with the seed it picks this frame's pixel noise,
  *   so the same (seed, t, x, y) always gives the same pixels.
+ *   highlight (default true): false draws every dark ball without its specular spot.
+ *   extras (default none): moving objects drawn over the static scene, before the target
+ *   (stress tests, scripts/perception-bench.mjs): 'ball' = a twin of the target (same
+ *   shading and shadow), 'square' = a dark square like the static ones.
  * @returns {{width:number, height:number, data:Uint8Array}} row-major gray, 0 = black
  */
-export function renderFrame({ seed = 1, t = 0, x, y, noise = true } = {}) {
+export function renderFrame({ seed = 1, t = 0, x, y, noise = true, highlight = true, extras = null } = {}) {
   const { base } = staticFor(seed);
   const img = new Float32Array(base); // copy
   const tg = SCENE.target;
+  const hl = highlight ? tg.highlightGray : null;
+  for (const e of extras ?? []) {
+    if (!Number.isFinite(e?.x) || !Number.isFinite(e?.y)) continue;
+    if (e.kind === 'square') drawSquare(img, e.x, e.y, SCENE.distractors.squares.sideM, SCENE.distractors.squares.gray);
+    else { drawShadow(img, e.x, e.y); drawBall(img, e.x, e.y, tg.radiusM, tg.bodyGray, tg.rimGray, hl); }
+  }
   if (Number.isFinite(x) && Number.isFinite(y)) {
     drawShadow(img, x, y);
-    drawBall(img, x, y, tg.radiusM, tg.bodyGray, tg.rimGray, tg.highlightGray);
+    drawBall(img, x, y, tg.radiusM, tg.bodyGray, tg.rimGray, hl);
   }
   // Writing through a clamped view rounds and clamps to 0..255 natively.
   const out = new Uint8ClampedArray(W * H);
@@ -172,8 +183,10 @@ function drawBall(img, xm, ym, rm, body, rim, highlight) {
       const along = (dx + dy) / (Math.SQRT2 * r);
       const tt = Math.min(1, Math.max(0, 0.5 * Math.min(d / r, 1) + 0.5 * along));
       let shade = body + (rim - body) * tt;
-      const hcov = cover(Math.hypot(px + 0.5 - hx, py + 0.5 - hy), hr);
-      shade += (highlight - shade) * hcov;
+      if (highlight != null) {
+        const hcov = cover(Math.hypot(px + 0.5 - hx, py + 0.5 - hy), hr);
+        shade += (highlight - shade) * hcov;
+      }
       const i = py * W + px;
       img[i] += (shade - img[i]) * cov;
     }

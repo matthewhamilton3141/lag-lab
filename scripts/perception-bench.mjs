@@ -20,6 +20,13 @@
 //     only estimator-side changes show up here). Prints each file's adaptive / rewind rmse
 //     and the medians; the baseline is adaptive 15.4 cm median.
 // --patch: a config patch over the profile (e.g. '{"live":{"localHint":"own"}}').
+// --stress <list>: harder scenes, comma-separated, each breaking one assumption:
+//     nohighlight   every dark ball is drawn without its specular spot (appearance cues)
+//     movingsquare  a dark square that wanders at 0.5 m/s (static-scenery assumptions)
+//     twin          a second dark ball, identical to the target, wandering at 0.5 m/s; the
+//                   referee answers on the twin 10% of the time (only continuity can tell)
+//     The moving object has its own wander path (rng 'perception-bench:decoy', pre-rolled
+//     20 s so it does not start on the target).
 //
 // Metrics (after a 2 s warm-up; local-reading metrics use the readings the estimators
 // were actually handed, i.e. after any perception-side filtering):
@@ -36,7 +43,8 @@ import { fileURLToPath } from 'node:url';
 import { TICK_MS, mergeConfig } from '../src/contracts.js';
 import { createWorld } from '../src/sim/world.js';
 import { createLiveDriver } from '../src/live/driver.js';
-import { sceneLayout } from '../src/live/scene.js';
+import { sceneLayout, renderFrame } from '../src/live/scene.js';
+import { createTarget } from '../src/sim/target.js';
 import { streamFor } from '../src/sim/rng.js';
 import { replayRecording } from '../src/sim/replay.js';
 
@@ -58,7 +66,7 @@ export const PROFILES = {
 };
 
 /** A simulated slow sensor: decide each answer at capture time, inject it at arrival. */
-function createSlowSensor(seed, p) {
+function createSlowSensor(seed, p, decoyAt = null, twinRate = 0) {
   const rng = streamFor(seed, 'perception-bench:slow');
   const lay = sceneLayout(seed).distractors;
   const pales = lay.filter((d) => d.kind === 'pale');
@@ -69,6 +77,7 @@ function createSlowSensor(seed, p) {
   function answer(truth) {
     const u = rng.next();
     if (u < p.miss) return null;
+    if (decoyAt && twinRate > 0 && rng.next() < twinRate) { stats.decoy++; const d = decoyAt(); return { x: d.x, y: d.y }; }
     const v = rng.next();
     if (v < p.pale && pales.length) { stats.decoy++; const d = pales[Math.floor(rng.next() * pales.length)]; return { x: d.x, y: d.y }; }
     if (v < p.pale + p.square && squares.length) { stats.decoy++; const d = squares[Math.floor(rng.next() * squares.length)]; return { x: d.x, y: d.y }; }
@@ -106,7 +115,11 @@ function createSlowSensor(seed, p) {
 }
 
 /** One closed-loop run. Returns the metrics for one seed. */
-export function runPerceptionBench({ profile = 'vlm', seed = 1, seconds = 60, patch = {} } = {}) {
+export const STRESS = ['nohighlight', 'movingsquare', 'twin'];
+
+export function runPerceptionBench({ profile = 'vlm', seed = 1, seconds = 60, patch = {}, stress = [] } = {}) {
+  for (const k of stress) if (!STRESS.includes(k)) throw new Error(`unknown stress ${k} (${STRESS.join(', ')})`);
+  if (stress.includes('movingsquare') && stress.includes('twin')) throw new Error('movingsquare and twin: pick one');
   const P = PROFILES[profile];
   if (!P) throw new Error(`unknown profile ${profile}`);
   const config = mergeConfig(mergeConfig(P.config, {
@@ -118,12 +131,25 @@ export function runPerceptionBench({ profile = 'vlm', seed = 1, seconds = 60, pa
   const world = createWorld(config);
   const cfg = world.peek().config;
   let fake = 0;
+  // The moving decoy (stress movingsquare / twin): its own wander path, pre-rolled 20 s.
+  const decoyKind = stress.includes('twin') ? 'ball' : stress.includes('movingsquare') ? 'square' : null;
+  let decoy = null;
+  const decoyPos = new Map();
+  if (decoyKind) {
+    const dcfg = { ...cfg, target: { motion: 'wander', speed: 0.5 } };
+    decoy = createTarget(() => dcfg, streamFor(seed, 'perception-bench:decoy'));
+    for (let k = 0; k < 2000; k++) decoy.step(TICK_MS, null);
+  }
+  const highlight = !stress.includes('nohighlight');
+  const render = (o) => renderFrame({ ...o, highlight, extras: decoyKind ? [{ kind: decoyKind, ...decoyPos.get(o.t) }] : null });
   const driver = createLiveDriver({
     world,
+    renderFrame: render,
     fetchImpl: () => Promise.reject(new Error('perception bench: no network')),
     nowMs: () => fake, // compute time 0: deterministic release times
   });
-  const slow = createSlowSensor(seed, P.slow);
+  let decoyNow = null;
+  const slow = createSlowSensor(seed, P.slow, decoyKind === 'ball' ? () => decoyNow : null, decoyKind === 'ball' ? 0.1 : 0);
   const truthAt = new Map();
   const fastSeen = []; // [tCapture, err] of local readings handed to the estimators
   world.tap({
@@ -143,6 +169,13 @@ export function runPerceptionBench({ profile = 'vlm', seed = 1, seconds = 60, pa
     world.step();
     const p = world.peek();
     truthAt.set(p.t, { x: p.truth.x, y: p.truth.y });
+    if (decoy) {
+      decoy.step(TICK_MS, null);
+      const d = decoy.state();
+      decoyNow = { x: d.x, y: d.y };
+      decoyPos.set(p.t, decoyNow);
+      decoyPos.delete(p.t - 1000);
+    }
     driver.tick();
     slow.tick(world, p.t, p.truth, cfg.live.remoteSigmaM);
     const s = world.sample();
@@ -161,7 +194,7 @@ export function runPerceptionBench({ profile = 'vlm', seed = 1, seconds = 60, pa
   const eps = episodes(seen);
   const rm = (id) => (e2[id][1] ? Math.sqrt(e2[id][0] / e2[id][1]) : NaN);
   return {
-    seed, profile,
+    seed, profile, stress,
     adaptive: rm('adaptive'), rewind: rm('rewind'), naive: rm('naive'),
     over1s: (over1 * TICK_MS) / 1000,
     good: seen.filter(([, e]) => e <= GOOD_M).length,
@@ -221,7 +254,7 @@ const cm = (m) => (Number.isFinite(m) ? (m * 100).toFixed(1) : '-');
 const lpad = (s, k) => String(s).padStart(k);
 
 function parseArgs(argv) {
-  const o = { profile: 'vlm', seeds: [1, 2, 3, 4, 5], seconds: 60, patch: {}, json: null, replay: false, quiet: false };
+  const o = { profile: 'vlm', seeds: [1, 2, 3, 4, 5], seconds: 60, patch: {}, json: null, replay: false, quiet: false, stress: [] };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i], v = argv[i + 1];
     if (a === '--profile') { o.profile = v; i++; }
@@ -229,6 +262,7 @@ function parseArgs(argv) {
     else if (a === '--seconds') { o.seconds = Number(v); i++; }
     else if (a === '--patch') { o.patch = JSON.parse(v); i++; }
     else if (a === '--json') { o.json = v; i++; }
+    else if (a === '--stress') { o.stress = v.split(',').filter(Boolean); i++; }
     else if (a === '--replay') o.replay = true;
     else if (a === '--quiet') o.quiet = true;
     else throw new Error(`unknown flag ${a}`);
@@ -244,8 +278,8 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
     console.log(`replay, 30 Grounding DINO recordings: adaptive median ${cm(median(rows.map((r) => r.adaptive)))} cm, rewind median ${cm(median(rows.map((r) => r.rewind)))} cm`);
     if (o.json) writeFileSync(o.json, JSON.stringify(rows, null, 2));
   } else {
-    const rows = o.seeds.map((seed) => runPerceptionBench({ profile: o.profile, seed, seconds: o.seconds, patch: o.patch }));
-    console.log(`\nPerception bench: profile ${o.profile}, ${o.seconds} s closed loop, sim time${Object.keys(o.patch).length ? `, patch ${JSON.stringify(o.patch)}` : ''}`);
+    const rows = o.seeds.map((seed) => runPerceptionBench({ profile: o.profile, seed, seconds: o.seconds, patch: o.patch, stress: o.stress }));
+    console.log(`\nPerception bench: profile ${o.profile}, ${o.seconds} s closed loop, sim time${o.stress.length ? `, stress ${o.stress.join('+')}` : ''}${Object.keys(o.patch).length ? `, patch ${JSON.stringify(o.patch)}` : ''}`);
     console.log(`${'seed'.padEnd(6)}${lpad('adapt', 8)}${lpad('rewind', 8)}${lpad('naive', 8)}${lpad('>1m s', 7)}${lpad('good', 6)}${lpad('out', 6)}${lpad('lock#', 7)}${lpad('lock s', 8)}${lpad('med', 6)}${lpad('max', 6)}${lpad('det out', 9)}${lpad('wall s', 8)}`);
     for (const r of rows) {
       console.log(`${String(r.seed).padEnd(6)}${lpad(cm(r.adaptive), 8)}${lpad(cm(r.rewind), 8)}${lpad(cm(r.naive), 8)}${lpad(r.over1s.toFixed(1), 7)}${lpad(r.good, 6)}${lpad(r.out, 6)}${lpad(r.lockCount, 7)}${lpad(r.lockTotalS.toFixed(1), 8)}${lpad(r.lockMedS.toFixed(1), 6)}${lpad(r.lockMaxS.toFixed(1), 6)}${lpad(r.detOutliers, 9)}${lpad((r.wallMs / 1000).toFixed(1), 8)}`);

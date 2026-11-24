@@ -20,9 +20,16 @@
 //     place, finds the decoy again, and fools the estimator some more.
 //   'own': near the detector's own last hit. No feedback from the estimator at all.
 //
-// config.live.sceneryMap (default false): the local detector learns a background from
-// its own frames and ignores blobs that are scenery (sceneryMap.js; tuning in
-// config.live.scenery). Only with the default detector (not a detectLocal from a test).
+// Perception-side checks on the local detector (both opt-in, default off; only with the
+// default detector, not a detectLocal from a test). Their state resets with the driver and
+// is rebuilt when their options change:
+//   config.live.sceneryMap: true  the detector learns a background from its own frames and
+//     ignores blobs that are scenery (sceneryMap.js; tuning in config.live.scenery).
+//   config.live.localAppearance: true | options over APPEARANCE_DEFAULTS  blobs that don't
+//     look like the ball (no highlight, boxy, not round) are dropped and a ball merged with
+//     another dark blob is split at its highlight (appearance.js).
+//   Both on: the scenery map finds the moving blobs, the appearance check judges them.
+//   Static scenery is the scenery map's job, moving decoys the appearance check's.
 
 import { TICK_MS } from '../contracts.js';
 import { LIVE_DEFAULTS } from './protocol.js';
@@ -30,6 +37,7 @@ import { createSchedule } from '../sim/sensors.js';
 import { renderFrame as defaultRender } from './scene.js';
 import { detectLocal as defaultDetect } from './localDetector.js';
 import { createSceneryMap, detectWithScenery } from './sceneryMap.js';
+import { createAppearanceDetector, createAppearanceJudge } from './appearance.js';
 import { encodeGrayPng } from './png.js';
 import { createRemoteClient, pct } from './remoteClient.js';
 
@@ -64,7 +72,7 @@ export function createLiveDriver({
   let epoch = 0;
   let seq = 0;               // request id sent to the server (echoed back)
   let lastT = -1;
-  let schedules, truthHist, held, flying, last, localStats, remoteErr, remoteLag, lastLocalHit, lastInjectError, scenery;
+  let schedules, truthHist, held, flying, last, localStats, remoteErr, remoteLag, lastLocalHit, lastInjectError, checks;
 
   function resetState() {
     epoch++;
@@ -77,9 +85,23 @@ export function createLiveDriver({
     remoteErr = [];
     remoteLag = [];          // world ms from capture to arrival (tArrive - tCapture)
     lastLocalHit = null;
-    scenery = null;          // created on the first frame with live.sceneryMap on
+    checks = null;           // perception-side checks (localChecks), built on first use
   }
   resetState();
+
+  /** The perception-side checks for the current options, or null when none is on. */
+  function localChecks() {
+    const { sceneryMap, scenery: sceneryOpts, localAppearance: app } = cfg.live;
+    if ((!sceneryMap && !app) || detectLocal !== defaultDetect) { checks = null; return null; }
+    const key = JSON.stringify([Boolean(sceneryMap), sceneryOpts ?? {}, app ?? false]);
+    if (checks?.key !== key) {
+      const appOpts = typeof app === 'object' && app ? app : {};
+      checks = sceneryMap
+        ? { key, map: createSceneryMap(sceneryOpts ?? {}), judge: app ? createAppearanceJudge(appOpts) : null }
+        : { key, appearance: createAppearanceDetector(appOpts) };
+    }
+    return checks;
+  }
 
   function readConfig() {
     const p = typeof world.peek === 'function' ? world.peek() : null;
@@ -170,13 +192,10 @@ export function createLiveDriver({
       let det = null;
       try {
         const opts = { hint, threshold: cfg.live.localThreshold, gateM: cfg.live.localGateM };
-        if (cfg.live.sceneryMap && detectLocal === defaultDetect) {
-          scenery ??= createSceneryMap(cfg.live.scenery ?? {});
-          det = detectWithScenery(frame, scenery, { ...opts, tMs: t });
-        } else {
-          scenery = null; // turned off: a map turned back on later starts fresh, not stale
-          det = detectLocal(frame, opts);
-        }
+        const c = localChecks();
+        if (c?.map) det = detectWithScenery(frame, c.map, { ...opts, tMs: t, judge: c.judge });
+        else if (c) det = c.appearance.detect(frame, opts);
+        else det = detectLocal(frame, opts);
       } catch (err) {
         lastInjectError = `local: ${err?.message ?? err}`;
       }
@@ -234,6 +253,7 @@ export function createLiveDriver({
         computeMs: { p50: pct(localStats.compute, 0.5) },
         errM: errSummary(localStats.err),
         outliers: localStats.outliers,
+        appearance: checks?.appearance ? checks.appearance.stats() : null,
       },
       lastError: lastInjectError ?? null,
     };
