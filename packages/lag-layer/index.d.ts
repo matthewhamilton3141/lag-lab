@@ -127,3 +127,20 @@ export function identityOptions(identity: true | (Partial<IdentityOptions> & { o
 export const LAYER_DEFAULTS: Required<Omit<LayerOptions, 'estimator' | 'identity' | 'gateM' | 'adaptive'>>;
 export const IDENTITY_DEFAULTS: IdentityOptions;
 export const IDENTITY_PER_WIDTH: Pick<IdentityOptions, 'assocM' | 'assocGrowM' | 'voteM' | 'voteSepM' | 'mixM'>;
+
+export interface Pose { x: number; y: number; heading?: number }
+
+export interface PoseHistory {
+  /** Store the pose at time t (any order; heading in radians, default 0). Throws on a non-finite t. */
+  add(t: number, pose: Pose): void;
+  /** Interpolated pose at t, or null outside the history or inside a gap longer than maxGapMs. */
+  at(t: number): Required<Pose> | null;
+  /** A camera-frame point at time t in world coordinates, or null if there is no pose then. */
+  toWorld(t: number, p: { x: number; y: number }): { x: number; y: number } | null;
+  /** A world point in the camera frame at time t, or null if there is no pose then. */
+  toCamera(t: number, p: { x: number; y: number }): { x: number; y: number } | null;
+  size(): number;
+  reset(): void;
+}
+
+export function createPoseHistory(opts?: { historyMs?: number; maxGapMs?: number }): PoseHistory;

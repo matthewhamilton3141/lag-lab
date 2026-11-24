@@ -78,6 +78,15 @@ The cross-check rescues the lock-ons, but it believes the VLM's wrong answers (0
 - `stats()` returns `{ rewinds, replayed, dropped, gated, recoveries, implausible, associated, identity? }`.
 - `reset()`, `options()`, `identity()` (the tracker, for debugging).
 
+`createPoseHistory({ historyMs = 30000, maxGapMs = 1000 })` keeps the camera's (or robot's) pose over time, for sensors that move. `add(t, { x, y, heading? })` stores a pose. `at(t)` interpolates (heading the short way round), or returns null outside the history or inside a gap longer than `maxGapMs`. `toWorld(t, p)` and `toCamera(t, p)` convert a point with the pose at time t. Convert a slow answer with `toWorld(tCapture, p)`, the pose when the frame was taken, before you `push()` it:
+
+```js
+const poses = createPoseHistory();
+poses.add(tFrame, cameraPose);                       // every frame
+const w = poses.toWorld(answer.tCapture, answer.xy); // when the late answer lands
+if (w) layer.push({ sensor: 'vlm', tCapture: answer.tCapture, ...w, sigma: 0.05 }, nowMs);
+```
+
 Options: `estimator`, `identity`, `gateM`, plus every key of `LAYER_DEFAULTS` (`src/defaults.js`, each one commented). An unknown key throws, and `undefined` means the default. The identity tracker is also exported on its own (`createIdentityTracker`, `lag-layer/identity`) for use with a different filter.
 
 ## Limits
@@ -87,7 +96,8 @@ Options: `estimator`, `identity`, `gateM`, plus every key of `LAYER_DEFAULTS` (`
 - **One clock.** `tCapture` must be on the robot's clock. A capture stamp that is off by 100 ms rewinds to the wrong moment, and the layer doesn't estimate clock offsets.
 - **History.** Readings older than the history (1.5 s, or more once it has sized itself) are dropped (`stats().dropped`).
 - **Identity start-up.** With two identical candidates, nothing can tell them apart before the first two votes (two slow answers plus their lag). The start-up guess can be wrong.
-- **Moving camera.** The layer works in whatever frame you give it. With a moving camera, convert detections to a world frame using the robot's pose *at capture time*, not at arrival.
+- **Moving camera.** The layer works in whatever frame you give it. With a moving camera, convert detections to a world frame using the camera's pose *at capture time* (`createPoseHistory`), not at arrival. The pose itself has to be good: in Lag Lab, odometry alone drifted to a 31 cm median pose error and a 48 cm tracking error, and registering each frame against a world-frame scenery map brought both back to about 1 and 3 cm. That registration is perception, so it lives outside the package (`src/live/worldSceneryMap.js`).
+- **Losing the target.** If the camera's view follows the estimate, a wrong start-up guess can take the real target out of view before any slow answer can vote, and then neither sensor sees it again. The layer doesn't search, and with no readings it keeps extrapolating at constant velocity. See the moving-camera section of the Lag Lab README.
 - **Perception-side checks** (background maps, appearance tests) depend on the sensor, so they stay in your detector. The layer needs a fast side that doesn't fail silently. Identity gives it that for moving decoys, and the cross-check gives a weaker version.
 
 ## Tests

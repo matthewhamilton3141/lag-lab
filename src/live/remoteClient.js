@@ -47,13 +47,15 @@ export function createRemoteClient({
    * @param {{id:number, tCapture:number, png:Uint8Array|Promise<Uint8Array>|(() => Promise<Uint8Array>), width?:number}} frame
    *   png may be a function: it is only called (the frame only encoded) when a slot is free.
    *   width: pixel width of the PNG (default FRAME.width), used to convert pixels to meters.
+   *   pxPerM: the PNG's pixels per meter, when it is not a picture of the whole world (a moving
+   *     camera's window). Then the answers are in that frame's own meters, from its top-left corner.
    * @returns {Promise<null | {id, tCapture, ok:boolean, det:Det|null, dets:Det[], alts:Alt[], skipped?:string,
    *   rttMs?:number, inferMs?:number|null, queueMs?:number|null, model?:string, error?:string}>}
    *   null when the frame was dropped because maxInFlight requests were already open.
    *   Det = { x, y, score, w, h, label } in meters.
    *   alts: see pickAlts(); always [] when det is null (a miss sends nothing at all).
    */
-  function send({ id, tCapture, png, width = FRAME.width }) {
+  function send({ id, tCapture, png, width = FRAME.width, pxPerM = null }) {
     const c = cfg();
     if (inFlight >= Math.max(1, c.maxInFlight)) {
       dropped++;
@@ -61,10 +63,10 @@ export function createRemoteClient({
     }
     inFlight++;
     sent++;
-    return run(c, id, tCapture, png, width).finally(() => { inFlight--; });
+    return run(c, id, tCapture, png, pxPerM ?? FRAME.pxPerM * (width / FRAME.width)).finally(() => { inFlight--; });
   }
 
-  async function run(c, id, tCapture, png, width) {
+  async function run(c, id, tCapture, png, ppm) {
     const base = { id, tCapture, ok: false, det: null, dets: [], alts: [] };
     // One timeout/abort guard covers the encode AND the request. If either one hangs
     // (an encoder that never finishes, a server that never answers), the guard gives
@@ -73,14 +75,14 @@ export function createRemoteClient({
     const guard = abortable(timeoutMs);
     open.add(guard);
     try {
-      return await runGuarded(c, id, tCapture, png, width, base, guard);
+      return await runGuarded(c, id, tCapture, png, ppm, base, guard);
     } finally {
       guard.done();
       open.delete(guard);
     }
   }
 
-  async function runGuarded(c, id, tCapture, png, width, base, guard) {
+  async function runGuarded(c, id, tCapture, png, ppm, base, guard) {
     let body;
     try {
       const t0 = nowMs();
@@ -130,8 +132,7 @@ export function createRemoteClient({
       skipped++;
       return { ...out, skipped: String(json.skipped) };
     }
-    const scale = width / FRAME.width;          // received image px -> FRAME px
-    const ppm = FRAME.pxPerM * scale;
+    // (ppm: the sent image's pixels per meter; for a picture of the whole world, FRAME.pxPerM x width / FRAME.width)
     const dets = (Array.isArray(json.dets) ? json.dets : [])
       .filter((d) => d && Number.isFinite(d.cx) && Number.isFinite(d.cy))
       .map((d) => ({

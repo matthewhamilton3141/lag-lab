@@ -197,7 +197,7 @@ export function createAppearanceDetector(opts = {}) {
   } = {}) {
     counts.frames++;
     const small = downsample2x(frame);
-    const ppm = FRAME.pxPerM * (small.width / FRAME.width);
+    const ppm = (frame.pxPerM ?? FRAME.pxPerM) * (small.width / frame.width);
     const ballArea = Math.PI * (radiusM * ppm) ** 2;
     const keep = {};
     const blobs = findBlobs(small, threshold, { keep })

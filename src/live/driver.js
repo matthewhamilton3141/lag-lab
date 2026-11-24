@@ -34,6 +34,21 @@
 //     every candidate is tracked, each late (slow) answer votes for the track that was
 //     there at its capture time, and the most-voted track is the reading (identity.js).
 //     For a moving decoy that looks just like the target.
+//
+// Moving camera (config.live.camera, absent = the fixed camera that sees the whole world):
+//   { mode: 'robot', widthPx, heightPx, odometry, register, worldMap, convertAt }
+//   The camera rides on the active estimator's robot, looking straight down, centred on it:
+//   each frame is a widthPx x heightPx window of the world (scene.js renderCameraFrame). The
+//   robot doesn't know its true pose, only odometry: the true motion scaled by (1 + scale),
+//   plus a random walk (variance walkM2PerM per meter travelled), plus per-frame jitterM.
+//   Detections are placed in the world at that estimated pose. With the scenery map on, the
+//   map is kept in world coordinates (worldSceneryMap.js; worldMap: false keeps the fixed
+//   camera's pixel map, to show why it fails), and `register` refines the pose against it
+//   each frame; the refinement is kept as a correction on top of odometry.
+//   Every frame's pose goes into a pose history (lag-layer createPoseHistory). A remote
+//   answer is in the frame it was about, so it goes to the world through the pose at its
+//   CAPTURE time (convertAt 'capture', the default); 'arrival' uses the pose when it
+//   arrives instead, which is the bug that shows why.
 
 import { TICK_MS } from '../contracts.js';
 import { LIVE_DEFAULTS } from './protocol.js';
@@ -43,6 +58,10 @@ import { detectLocal as defaultDetect } from './localDetector.js';
 import { createSceneryMap, detectWithScenery } from './sceneryMap.js';
 import { createAppearanceDetector, createAppearanceJudge } from './appearance.js';
 import { createIdentityTracker } from './identity.js';
+import { createWorldSceneryMap } from './worldSceneryMap.js';
+import { renderCameraFrame as defaultRenderCamera } from './scene.js';
+import { createPoseHistory } from '../../packages/lag-layer/src/pose.js';
+import { streamFor } from '../sim/rng.js';
 import { encodeGrayPng } from './png.js';
 import { createRemoteClient, pct } from './remoteClient.js';
 
@@ -57,6 +76,7 @@ const OUTLIER_M = 1;
  * @param {(frame) => Promise<Uint8Array>} [opts.encodePng]
  * @param {() => number} [opts.nowMs]         wall clock, ms
  * @param {Function} [opts.renderFrame]       for tests
+ * @param {Function} [opts.renderCamera]      a moving camera's renderer (live.camera), for tests
  * @param {Function} [opts.detectLocal]       for tests
  * @param {number} [opts.timeoutMs]           remote request timeout
  */
@@ -66,6 +86,7 @@ export function createLiveDriver({
   encodePng = encodeGrayPng,
   nowMs = () => performance.now(),
   renderFrame = defaultRender,
+  renderCamera = defaultRenderCamera,
   detectLocal = defaultDetect,
   timeoutMs = 5000,
 } = {}) {
@@ -78,6 +99,7 @@ export function createLiveDriver({
   let seq = 0;               // request id sent to the server (echoed back)
   let lastT = -1;
   let schedules, truthHist, held, flying, last, localStats, remoteErr, remoteLag, lastLocalHit, lastInjectError, checks;
+  let cam; // moving-camera state (live.camera), null for the fixed camera
 
   function resetState() {
     epoch++;
@@ -92,19 +114,64 @@ export function createLiveDriver({
     lastLocalHit = null;
     checks?.untap?.();
     checks = null;           // perception-side checks (localChecks), built on first use
+    cam = null;
   }
   resetState();
+
+  const CAMERA_DEFAULTS = {
+    mode: 'fixed', widthPx: 320, heightPx: 192,
+    odometry: { scale: 0, walkM2PerM: 0, jitterM: 0 },
+    register: null, worldMap: true, convertAt: 'capture',
+  };
+  /** live.camera with defaults, or null for the fixed camera. */
+  function cameraConfig() {
+    const c = cfg.live.camera;
+    if (!c || c.mode !== 'robot') return null;
+    return { ...CAMERA_DEFAULTS, ...c, odometry: { ...CAMERA_DEFAULTS.odometry, ...(c.odometry ?? {}) } };
+  }
+
+  /** Track the robot's odometry (every tick) for a moving camera. */
+  function trackPose(p) {
+    const cc = cameraConfig();
+    if (!cc || !p.robot) return;
+    if (!cam) {
+      cam = {
+        rng: streamFor(cfg.seed, 'camera:odometry'),
+        lastTrue: { x: p.robot.x, y: p.robot.y },
+        odo: { x: p.robot.x, y: p.robot.y },   // where odometry says the robot is
+        corr: { x: 0, y: 0 },                   // registration's correction on top of odometry
+        poses: createPoseHistory({ historyMs: 30000 }),
+        err: [], regShift: [], frames: 0,
+      };
+    }
+    const o = cc.odometry;
+    const dx = p.robot.x - cam.lastTrue.x, dy = p.robot.y - cam.lastTrue.y;
+    const d = Math.hypot(dx, dy);
+    cam.odo.x += dx * (1 + o.scale);
+    cam.odo.y += dy * (1 + o.scale);
+    if (o.walkM2PerM > 0 && d > 0) {
+      const sd = Math.sqrt(o.walkM2PerM * d);
+      cam.odo.x += cam.rng.normal(0, sd);
+      cam.odo.y += cam.rng.normal(0, sd);
+    }
+    cam.lastTrue = { x: p.robot.x, y: p.robot.y };
+  }
 
   /** The perception-side checks for the current options, or null when none is on. */
   function localChecks() {
     const { sceneryMap, scenery: sceneryOpts, localAppearance: app, localIdentity: idn } = cfg.live;
     if ((!sceneryMap && !app) || detectLocal !== defaultDetect) { dropChecks(); return null; }
-    const key = JSON.stringify([Boolean(sceneryMap), sceneryOpts ?? {}, app ?? false, idn ?? false, cfg.estimators?.maxSpeedMps ?? null]);
+    const key = JSON.stringify([Boolean(sceneryMap), sceneryOpts ?? {}, app ?? false, idn ?? false, cfg.estimators?.maxSpeedMps ?? null, cameraConfig()]);
     if (checks?.key !== key) {
       dropChecks();
       const appOpts = typeof app === 'object' && app ? app : {};
+      const cc = cameraConfig();
+      const worldMap = cc && cc.worldMap !== false;
+      const map = worldMap
+        ? createWorldSceneryMap({ ...(sceneryOpts ?? {}), register: cc.register ?? null })
+        : createSceneryMap(sceneryOpts ?? {});
       checks = sceneryMap
-        ? { key, map: createSceneryMap(sceneryOpts ?? {}), judge: app ? createAppearanceJudge(appOpts) : null, identity: null }
+        ? { key, map, judge: app ? createAppearanceJudge(appOpts) : null, identity: null }
         : { key, appearance: createAppearanceDetector(appOpts) };
       if (sceneryMap && idn) {
         const id = createIdentityTracker({
@@ -165,6 +232,7 @@ export function createLiveDriver({
     if (t < lastT) resetState();   // world.reset(), a seed or motion change
     lastT = t;
     truthHist.set(t, { x: p.truth.x, y: p.truth.y });
+    trackPose(p);
     if (truthHist.size > TRUTH_KEEP_MS / TICK_MS) {
       for (const k of truthHist.keys()) { if (k < t - TRUTH_KEEP_MS) truthHist.delete(k); else break; }
     }
@@ -202,8 +270,22 @@ export function createLiveDriver({
     }
     if (!due.fast && !due.slow) return;
 
-    const frame = renderFrame({ seed: cfg.seed, t, x: p.truth.x, y: p.truth.y });
-    last = { t, frame, local: null, remote: last.remote };
+    const cc = cameraConfig();
+    let frame, estOrigin = null, trueOrigin = null;
+    if (cc && cam) {
+      const half = { x: cc.widthPx / 2 / 32, y: cc.heightPx / 2 / 32 };
+      trueOrigin = { x: p.robot.x - half.x, y: p.robot.y - half.y };
+      frame = renderCamera({ seed: cfg.seed, t, x: p.truth.x, y: p.truth.y, origin: trueOrigin, widthPx: cc.widthPx, heightPx: cc.heightPx });
+      const j = cc.odometry.jitterM;
+      estOrigin = {
+        x: cam.odo.x + cam.corr.x - half.x + (j > 0 ? cam.rng.normal(0, j) : 0),
+        y: cam.odo.y + cam.corr.y - half.y + (j > 0 ? cam.rng.normal(0, j) : 0),
+      };
+      cam.half = half;
+    } else {
+      frame = renderFrame({ seed: cfg.seed, t, x: p.truth.x, y: p.truth.y });
+    }
+    last = { t, frame, local: null, remote: last.remote, origin: trueOrigin };
 
     if (due.fast) {
       localStats.frames++;
@@ -216,9 +298,17 @@ export function createLiveDriver({
       try {
         const opts = { hint, threshold: cfg.live.localThreshold, gateM: cfg.live.localGateM };
         const c = localChecks();
-        if (c?.map) det = detectWithScenery(frame, c.map, { ...opts, tMs: t, judge: c.judge, identity: c.identity });
-        else if (c) det = c.appearance.detect(frame, opts);
-        else det = detectLocal(frame, opts);
+        if (c?.map) {
+          det = detectWithScenery(frame, c.map, { ...opts, tMs: t, judge: c.judge, identity: c.identity, origin: estOrigin });
+          // A world map may have refined the pose (registration): use that from now on.
+          if (estOrigin && typeof c.map.origin === 'function' && c.map.origin()) estOrigin = c.map.origin();
+        } else {
+          // Plain detectors work in the frame's own meters: move the hint in, the result out.
+          const o = estOrigin ?? { x: 0, y: 0 };
+          const local = estOrigin ? { ...opts, hint: hint ? { x: hint.x - o.x, y: hint.y - o.y } : null } : opts;
+          det = c ? c.appearance.detect(frame, local) : detectLocal(frame, local);
+          if (det && estOrigin) det = { ...det, x: det.x + o.x, y: det.y + o.y };
+        }
       } catch (err) {
         lastInjectError = `local: ${err?.message ?? err}`;
       }
@@ -237,25 +327,54 @@ export function createLiveDriver({
       }
     }
 
+    if (cc && cam && estOrigin) {
+      // This frame's pose: into the history (for late answers about it), and the
+      // registration's correction kept on top of odometry for the next frame.
+      cam.corr = { x: estOrigin.x + cam.half.x - cam.odo.x, y: estOrigin.y + cam.half.y - cam.odo.y };
+      cam.poses.add(t, estOrigin);
+      cam.frames++;
+      push(cam.err, Math.hypot(estOrigin.x - trueOrigin.x, estOrigin.y - trueOrigin.y));
+      last.estOrigin = { ...estOrigin };
+    }
+
     if (due.slow) {
       const ep = epoch;
       const key = ++seq;
       const before = client.inFlight;
       // png is lazy: a frame dropped for maxInFlight is never encoded.
-      const req = client.send({ id: key, tCapture: t, png: () => encodePng(frame), width: frame.width });
+      const req = client.send({ id: key, tCapture: t, png: () => encodePng(frame), width: frame.width, pxPerM: frame.pxPerM ?? null });
       if (client.inFlight > before) flying.set(key, { sensor: 'slow', tCapture: t, x: p.truth.x, y: p.truth.y });
       req.then((r) => {
         flying.delete(key);
         if (!r || stopped || ep !== epoch) return;
         if (r.ok && !r.skipped) last.remote = { tCapture: r.tCapture, dets: r.dets.map((d) => ({ ...d })) };
         if (!r.det) return;
+        // A moving camera's answer is in that frame's meters: to the world by its pose.
+        const w = (q) => (cc && cam ? toWorld(r.tCapture, q) : q);
+        const det = w(r.det);
+        if (!det) return;
         const truth = truthHist.get(r.tCapture);
-        if (truth) push(remoteErr, Math.hypot(r.det.x - truth.x, r.det.y - truth.y));
-        const m = { sensor: 'slow', tCapture: r.tCapture, x: r.det.x, y: r.det.y, sigma: cfg.live.remoteSigmaM };
-        if (r.alts?.length) m.alts = r.alts.map((a) => ({ x: a.x, y: a.y, score: a.score }));
+        if (truth) push(remoteErr, Math.hypot(det.x - truth.x, det.y - truth.y));
+        const m = { sensor: 'slow', tCapture: r.tCapture, x: det.x, y: det.y, sigma: cfg.live.remoteSigmaM };
+        if (r.alts?.length) m.alts = r.alts.map((a) => ({ ...w(a), score: a.score })).filter((a) => Number.isFinite(a.x));
         safeInject(ep, m);
       }, () => { flying.delete(key); });
     }
+  }
+
+  /**
+   * A point in the frame captured at tCapture (its own meters) -> world meters, through the
+   * pose at capture time (convertAt 'capture') or the newest pose ('arrival', the bug).
+   * null when that frame's pose is no longer known.
+   */
+  function toWorld(tCapture, q) {
+    const cc = cameraConfig();
+    if (!cam) return null;
+    if (cc?.convertAt === 'arrival') {
+      const o = last.estOrigin;
+      return o ? { x: q.x + o.x, y: q.y + o.y } : null;
+    }
+    return cam.poses.toWorld(tCapture, q);
   }
 
   function stats() {
@@ -279,6 +398,11 @@ export function createLiveDriver({
         appearance: checks?.appearance ? checks.appearance.stats() : null,
         identity: checks?.identity ? checks.identity.stats() : null,
       },
+      camera: cam ? {
+        frames: cam.frames,
+        poseErrM: { p50: pct(cam.err, 0.5), p95: pct(cam.err, 0.95), max: cam.err.length ? Math.max(...cam.err) : null },
+        map: checks?.map?.stats ? checks.map.stats() : null,
+      } : null,
       lastError: lastInjectError ?? null,
     };
   }
@@ -298,6 +422,10 @@ export function createLiveDriver({
     inFlight() {
       return [...flying.values()].map((m) => ({ ...m }));
     },
+    /** Moving camera: a point in the frame captured at tCapture -> world (see toWorld), or null. */
+    cameraToWorld: (tCapture, q) => toWorld(tCapture, q),
+    /** Moving camera: the newest frame's true and estimated origin, or null. */
+    cameraFrame: () => (cam && last.origin ? { t: last.t, origin: { ...last.origin }, estOrigin: last.estOrigin ? { ...last.estOrigin } : null, width: last.frame.width, height: last.frame.height } : null),
     stop() {
       stopped = true;
       dropChecks();

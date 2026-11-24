@@ -234,11 +234,13 @@ export function createWorld(patch) {
     },
     /**
      * Cheap per-tick read for the live driver (not part of the UI contract):
-     * t, truth now, the active estimator's estimate (or null) and a config copy.
+     * t, truth now, the active estimator's estimate (or null), the active estimator's robot
+     * (true pose: a camera riding on it, see live.camera) and a config copy.
      */
     peek() {
       const est = lastEst[config.active] ?? null;
-      return { t, truth: target.state(), est: est ? { ...est } : null, config: structuredClone(config) };
+      const robot = robots[config.active]?.state() ?? null;
+      return { t, truth: target.state(), est: est ? { ...est } : null, robot, config: structuredClone(config) };
     },
   };
 }

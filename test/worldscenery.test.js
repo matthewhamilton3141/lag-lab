@@ -1,0 +1,69 @@
+// Moving camera: the camera window renderer, the world-frame scenery map and its
+// registration (src/live/worldSceneryMap.js), and the driver's moving camera (live.camera).
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { renderCameraFrame, renderFrame, sceneLayout } from '../src/live/scene.js';
+import { createWorldSceneryMap } from '../src/live/worldSceneryMap.js';
+import { detectWithScenery, createSceneryMap } from '../src/live/sceneryMap.js';
+import { downsample2x } from '../src/live/localDetector.js';
+import { runPerceptionBench } from '../scripts/perception-bench.mjs';
+
+const OFF = { x: 30, y: 30 }; // the ball off the world: scenery only
+
+test('renderCameraFrame at a whole-pixel origin is the world frame cropped', () => {
+  const full = renderFrame({ seed: 3, t: 0, x: 7, y: 4, noise: false });
+  const cam = renderCameraFrame({ seed: 3, t: 0, x: 7, y: 4, noise: false, origin: { x: 5, y: 2 }, widthPx: 64, heightPx: 32 });
+  assert.equal(cam.pxPerM, 32);
+  for (let v = 0; v < 32; v++) for (let u = 0; u < 64; u++) {
+    assert.equal(cam.data[v * 64 + u], full.data[(2 * 32 + v) * 640 + 5 * 32 + u]);
+  }
+  const out = renderCameraFrame({ seed: 3, t: 0, ...OFF, noise: false, origin: { x: -5, y: 0 }, widthPx: 8, heightPx: 8 });
+  assert.ok(out.data.every((g) => g === 150), 'outside the world: the wall');
+});
+
+test('registration recovers a wrong pose to within half a centimetre', () => {
+  const map = createWorldSceneryMap({ register: { radiusPx: 3 } });
+  const pose = (k) => ({ x: 4 + 0.02 * k, y: 3 + 0.013 * k });
+  let t = 0;
+  for (let k = 0; k < 40; k++, t += 33) {
+    const s = downsample2x(renderCameraFrame({ seed: 1, t, ...OFF, origin: pose(k) }));
+    const got = map.view(s, pose(k));
+    assert.ok(Math.hypot(got.x - pose(k).x, got.y - pose(k).y) < 0.005, `frame ${k}`);
+    map.update(s, t);
+  }
+  for (const [dx, dy] of [[0.05, 0], [0, -0.08], [0.1, 0.1], [-0.15, 0.05]]) {
+    const o = pose(40);
+    const s = downsample2x(renderCameraFrame({ seed: 1, t, ...OFF, origin: o }));
+    const got = map.view(s, { x: o.x + dx, y: o.y + dy });
+    assert.ok(Math.hypot(got.x - o.x, got.y - o.y) < 0.005, `offset ${dx}, ${dy}: ${got.x - o.x}, ${got.y - o.y}`);
+  }
+});
+
+test('a moving camera: the world map ignores scenery, the pixel map does not', () => {
+  // The camera pans over a static dark square; nothing moves in the world.
+  const sq = sceneLayout(1).distractors.find((d) => d.kind === 'square');
+  const run = (map) => {
+    let hits = 0;
+    for (let k = 0; k < 60; k++) {
+      const o = { x: sq.x - 5 + 0.03 * k, y: sq.y - 3 };
+      const f = renderCameraFrame({ seed: 1, t: k * 33, ...OFF, origin: o });
+      if (detectWithScenery(f, map, { tMs: k * 33, origin: o, hint: { x: sq.x, y: sq.y } })) hits++;
+    }
+    return hits;
+  };
+  assert.equal(run(createWorldSceneryMap()), 0);
+  // The fixed camera's pixel map sees the square slide across its pixels: "new", so a candidate.
+  assert.ok(run(createSceneryMap()) > 20);
+});
+
+test('perception bench, moving camera with odometry drift: registration keeps the pose within a few cm', () => {
+  const live = { sceneryMap: true, localAppearance: true, localIdentity: true };
+  const odometry = { scale: 0.03, walkM2PerM: 0.0004, jitterM: 0.01 };
+  const base = { live: { ...live, camera: { mode: 'robot', odometry } }, estimators: { localCheck: null } };
+  const reg = { live: { ...live, camera: { mode: 'robot', odometry, register: { radiusPx: 3 } } }, estimators: { localCheck: null } };
+  const a = runPerceptionBench({ seed: 2, seconds: 20, patch: base });
+  const b = runPerceptionBench({ seed: 2, seconds: 20, patch: reg });
+  assert.ok(a.camera.poseErrM.p50 > 0.05, `odometry alone drifts: ${a.camera.poseErrM.p50}`);
+  assert.ok(b.camera.poseErrM.p95 < 0.03, `registered: ${b.camera.poseErrM.p95}`);
+  assert.ok(b.adaptive < 0.08 && b.out === 0, JSON.stringify({ adaptive: b.adaptive, out: b.out }));
+});

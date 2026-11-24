@@ -39,7 +39,8 @@ src/contracts.js        shared config, estimator list, WorldView shape (the cont
 src/sim/                deterministic sim: rng, target, sensors, robot, world, bench
 src/sim/estimators/     the seven strategies (rewind, adaptive, delayed and the Kalman filter
                         are re-exported from packages/lag-layer)
-packages/lag-layer/     the latency layer as a dependency-free package: estimators, identity
+packages/lag-layer/     the latency layer as a dependency-free package: estimators, identity,
+                        pose history
 src/ui/                 canvas playground + error chart
 reading.html            the long-form explainer
 test/                   node:test suites
@@ -264,5 +265,42 @@ layer.estimate(nowMs);
 ```
 
 It is not a copy. The sim's estimators and `src/live/identity.js` now re-export the package's modules, so every number in this README comes from the package's code. `test/lag-layer.test.js` drives live and real-footage recordings through the public API and through the sim's estimators, and checks that every tick's estimate and the final stats are identical. The perception-side checks (scenery map, appearance) depend on the sensor, so they stay in `src/live/`. The package's README has a "which options to use" table built from the results above, plus a self-contained example (`node packages/lag-layer/examples/two-sensors.mjs`: a twin and a VLM that is wrong 10% of the time; time >0.5 m off over 10 seeds was 309 s with no checks, 11.5 s with the cross-check and 6.6 s with identity).
+
+## A moving camera
+
+Everything above had a fixed camera that sees the whole scene. On a robot the camera moves, and that breaks two things: the scenery map (scenery slides across the pixels, so all of it looks new), and the meaning of a late answer (pixels in a 1.2 s old frame are relative to where the camera was 1.2 s ago). `live.camera: { mode: 'robot' }` puts a 10 x 6 m overhead camera (320 x 192 px, a quarter of the scene) on the robot that chases the estimate. Its pose comes from odometry with a 3% scale error, a random walk (0.0004 m²/m) and 1 cm jitter per frame. Both sensors see only that window. The slow answers are in camera pixels, and they are converted to the world with the pose at their capture time (`createPoseHistory` in the package).
+
+Three pieces:
+
+- **A world-frame scenery map** (`src/live/worldSceneryMap.js`). The background lives in world cells (16 per meter), not pixels. Each frame is warped into it with the camera's pose, and the background is warped back out to compare. Cells are learned from what the camera has seen. A cell never seen before is seeded from the current frame, except around the estimate, so the ball isn't learned as scenery.
+- **Registration.** Odometry drifts, so each frame is matched against the map: a ±3 px integer search, then a fractional one, on blurred images, with a truncated squared cost. That gives a correction on top of odometry, like ROS's map -> odom.
+- **Capture-time conversion.** Every frame's pose is stored. A late answer is converted with the pose when its frame was taken, not the pose when it lands.
+
+Perception bench, VLM profile, seeds 1-10, 60 s, scenery map + appearance + identity, `localCheck: null`:
+
+| | Adaptive rmse, median of seeds | Time >1 m off | Pose error p50 / p95 |
+|---|---|---|---|
+| fixed camera (the baseline) | 2.7 cm | 0 s | |
+| moving, exact pose | 2.8 cm | 0 s | 0 |
+| moving, odometry alone | 48.5 cm | 26.8 s | 31 / 151 cm |
+| **moving, odometry + registration** | **2.9 cm** | **0 s** | **0.9 / 2.6 cm** |
+| moving, no scenery map | 61.2 cm | 70.2 s | 0 |
+| moving, the fixed camera's pixel map, no appearance check | 38.5 cm | 68.3 s | 0 |
+| moving, world map + registration, no appearance check | 2.9 cm | 0 s | 0.9 / 2.6 cm |
+| GDINO profile, fixed / moving + registration | 7.9 / 8.2 cm | 0 s | 1.2 / 2.8 cm |
+
+Registration takes the moving camera back to the fixed camera's numbers. The world map does the work that the pixel map did: without the appearance check, the pixel map collapses on a moving camera (38.5 cm) and the world map doesn't (2.9 cm).
+
+The bugs on the way are general:
+
+- **Register against a frozen reference.** Registering against the map that the same frames are teaching drifts. The map and the pose move together, and even with perfect odometry they had drifted 0.3 m. The reference is the mean of each cell's first 20 sightings, and then it stops learning.
+- **Blur before matching.** On sharp images, sub-pixel registration locks to whole pixels (1.6 cm off on an identical frame).
+- **Keep the target out of the reference.** On one seed the ball's first position was seeded into the reference, registration then followed the ball, and the estimate ended 8 m off. Now the reference learns a cell only where the frame agrees with the background, and registration skips foreground points.
+- **Use only points known at every shift.** Points that are known at some shifts and not others bias the search.
+- **Convert at capture time.** Here, converting with the pose at arrival costs only 0.4 cm (3.3 vs 2.9 cm), because this camera follows the ball: the robot moves in the ball's direction during the lag, which cancels most of the error. A camera that pans away, or a robot that turns, doesn't get that luck. The package's pose test shows the full error: the distance driven during the lag.
+
+**Open problem: a wrong start-up guess is now fatal.** With the twin, the moving camera does far worse than the fixed one: 70.3 s >1 m off against 13.1 s. Two seeds have an rmse of 11 m and 2.3 m. With the moving square it is 58 s against 0.2 s, all from one seed. Traces of the two worst runs show that both are the start-up ambiguity from the identity section. At t=0 the window holds the ball and the decoy, and the first pick is the decoy. The robot drives after it, and the ball leaves the window at about 2 s, before the votes could correct anything. The VLM then finds no ball in 7 of 9 frames (47 of 49 with the square), and nothing ever brings the camera back. A fixed camera gets the same wrong guess, but the VLM still sees everything, and the votes fix it in a few seconds. Two things are missing. A robot shouldn't commit its camera to a guess that identity hasn't confirmed. And "no target in this frame" is an answer, not a miss: it says the track being followed isn't the target. On the second trace the estimate also coasts at constant velocity for 56 s with no readings, out past the edge of the world.
+
+`node scripts/perception-bench.mjs --patch '{"live":{"sceneryMap":true,"localAppearance":true,"localIdentity":true,"camera":{"mode":"robot","odometry":{"scale":0.03,"walkM2PerM":0.0004,"jitterM":0.01},"register":{"radiusPx":3}}},"estimators":{"localCheck":null}}'` reproduces the registered row. The bench prints a camera table (pose error, time the ball was in view).
 
 Other clips: `node scripts/make-clip.mjs` renders the before/after clips of the simulated scene (`node scripts/sim-recordings.mjs` first, for the two simulated ones). `docs/prior-art.md` is a sourced brief on what these techniques are called in tracking, robotics and games.

@@ -43,7 +43,7 @@ import { fileURLToPath } from 'node:url';
 import { TICK_MS, mergeConfig } from '../src/contracts.js';
 import { createWorld } from '../src/sim/world.js';
 import { createLiveDriver } from '../src/live/driver.js';
-import { sceneLayout, renderFrame } from '../src/live/scene.js';
+import { sceneLayout, renderFrame, renderCameraFrame } from '../src/live/scene.js';
 import { createTarget } from '../src/sim/target.js';
 import { streamFor } from '../src/sim/rng.js';
 import { replayRecording } from '../src/sim/replay.js';
@@ -65,8 +65,15 @@ export const PROFILES = {
   },
 };
 
-/** A simulated slow sensor: decide each answer at capture time, inject it at arrival. */
-function createSlowSensor(seed, p, decoyAt = null, twinRate = 0) {
+/**
+ * A simulated slow sensor: decide each answer at capture time, inject it at arrival.
+ * camera (a moving camera, live.camera): the live driver. The sensor then answers about the
+ * driver's frame: it captures on the first frame at or after each capture instant, sees
+ * only what is inside that frame (the ball out of view = a miss; only decoys in view can
+ * fool it), and answers in that frame's meters, which the driver converts to the world when
+ * the answer arrives (driver.cameraToWorld: the pose at capture time, or at arrival).
+ */
+function createSlowSensor(seed, p, decoyAt = null, twinRate = 0, camera = null) {
   const rng = streamFor(seed, 'perception-bench:slow');
   const lay = sceneLayout(seed).distractors;
   const pales = lay.filter((d) => d.kind === 'pale');
@@ -74,13 +81,15 @@ function createSlowSensor(seed, p, decoyAt = null, twinRate = 0) {
   const pending = [];
   let nextCapture = p.periodMs; // first capture one period in
   const stats = { captured: 0, answered: 0, decoy: 0, off: 0 };
-  function answer(truth) {
+  function answer(truth, seen = null) {
     const u = rng.next();
     if (u < p.miss) return null;
-    if (decoyAt && twinRate > 0 && rng.next() < twinRate) { stats.decoy++; const d = decoyAt(); return { x: d.x, y: d.y }; }
+    if (seen && !seen(truth)) { stats.unseen = (stats.unseen ?? 0) + 1; return null; }
+    const P = seen ? pales.filter(seen) : pales, S = seen ? squares.filter(seen) : squares;
+    if (decoyAt && twinRate > 0 && rng.next() < twinRate && (!seen || seen(decoyAt()))) { stats.decoy++; const d = decoyAt(); return { x: d.x, y: d.y }; }
     const v = rng.next();
-    if (v < p.pale && pales.length) { stats.decoy++; const d = pales[Math.floor(rng.next() * pales.length)]; return { x: d.x, y: d.y }; }
-    if (v < p.pale + p.square && squares.length) { stats.decoy++; const d = squares[Math.floor(rng.next() * squares.length)]; return { x: d.x, y: d.y }; }
+    if (v < p.pale && P.length) { stats.decoy++; const d = P[Math.floor(rng.next() * P.length)]; return { x: d.x, y: d.y }; }
+    if (v < p.pale + p.square && S.length) { stats.decoy++; const d = S[Math.floor(rng.next() * S.length)]; return { x: d.x, y: d.y }; }
     if (v < p.pale + p.square + p.off) {
       stats.off++;
       const r = p.offMinM + rng.next() * (p.offMaxM - p.offMinM), a = rng.next() * 2 * Math.PI;
@@ -92,21 +101,24 @@ function createSlowSensor(seed, p, decoyAt = null, twinRate = 0) {
     stats,
     /** Call once per tick after world.step(), with the truth at t. */
     tick(world, t, truth, sigma) {
-      if (t >= nextCapture) {
+      const f = camera ? camera.cameraFrame() : null;
+      if (t >= nextCapture && (!camera || (f && f.t === t))) {
         nextCapture += p.periodMs;
         stats.captured++;
-        const a = answer(truth);
+        // A moving camera sees its own window only (the object's centre inside the frame).
+        const seen = f ? (q) => q.x >= f.origin.x && q.x < f.origin.x + f.width / 32 && q.y >= f.origin.y && q.y < f.origin.y + f.height / 32 : null;
+        const a = answer(truth, seen);
         if (a) {
           const lag = Math.max(TICK_MS, Math.round(p.latencyMs + rng.normal(0, p.jitterMs)));
-          pending.push({ tCapture: t, at: t + lag, ...a });
+          pending.push({ tCapture: t, at: t + lag, ...(f ? { cam: { x: a.x - f.origin.x, y: a.y - f.origin.y } } : a) });
         }
       }
       // world.inject delivers on the NEXT step, so inject on the tick just before arrival.
       for (let i = pending.length - 1; i >= 0; i--) {
         const m = pending[i];
         if (t + TICK_MS >= m.at) {
-          world.inject({ sensor: 'slow', tCapture: m.tCapture, x: m.x, y: m.y, sigma });
-          stats.answered++;
+          const q = m.cam ? camera.cameraToWorld(m.tCapture, m.cam) : m;
+          if (q) { world.inject({ sensor: 'slow', tCapture: m.tCapture, x: q.x, y: q.y, sigma }); stats.answered++; }
           pending.splice(i, 1);
         }
       }
@@ -117,7 +129,7 @@ function createSlowSensor(seed, p, decoyAt = null, twinRate = 0) {
 /** One closed-loop run. Returns the metrics for one seed. */
 export const STRESS = ['nohighlight', 'movingsquare', 'twin'];
 
-export function runPerceptionBench({ profile = 'vlm', seed = 1, seconds = 60, patch = {}, stress = [] } = {}) {
+export function runPerceptionBench({ profile = 'vlm', seed = 1, seconds = 60, patch = {}, stress = [], onTick = null } = {}) {
   for (const k of stress) if (!STRESS.includes(k)) throw new Error(`unknown stress ${k} (${STRESS.join(', ')})`);
   if (stress.includes('movingsquare') && stress.includes('twin')) throw new Error('movingsquare and twin: pick one');
   const P = PROFILES[profile];
@@ -141,15 +153,20 @@ export function runPerceptionBench({ profile = 'vlm', seed = 1, seconds = 60, pa
     for (let k = 0; k < 2000; k++) decoy.step(TICK_MS, null);
   }
   const highlight = !stress.includes('nohighlight');
-  const render = (o) => renderFrame({ ...o, highlight, extras: decoyKind ? [{ kind: decoyKind, ...decoyPos.get(o.t) }] : null });
+  const extras = (o) => (decoyKind ? [{ kind: decoyKind, ...decoyPos.get(o.t) }] : null);
+  const render = (o) => renderFrame({ ...o, highlight, extras: extras(o) });
+  const renderCamera = (o) => renderCameraFrame({ ...o, highlight, extras: extras(o) });
+  const moving = cfg.live?.camera?.mode === 'robot';
   const driver = createLiveDriver({
     world,
     renderFrame: render,
+    renderCamera,
     fetchImpl: () => Promise.reject(new Error('perception bench: no network')),
     nowMs: () => fake, // compute time 0: deterministic release times
   });
   let decoyNow = null;
-  const slow = createSlowSensor(seed, P.slow, decoyKind === 'ball' ? () => decoyNow : null, decoyKind === 'ball' ? 0.1 : 0);
+  const slow = createSlowSensor(seed, P.slow, decoyKind === 'ball' ? () => decoyNow : null, decoyKind === 'ball' ? 0.1 : 0, moving ? driver : null);
+  let inView = 0, viewTicks = 0;
   const truthAt = new Map();
   const fastSeen = []; // [tCapture, err] of local readings handed to the estimators
   world.tap({
@@ -177,8 +194,16 @@ export function runPerceptionBench({ profile = 'vlm', seed = 1, seconds = 60, pa
       decoyPos.delete(p.t - 1000);
     }
     driver.tick();
+    if (moving) {
+      const f = driver.cameraFrame();
+      if (f && p.t > WARMUP_MS) {
+        viewTicks++;
+        if (p.truth.x >= f.origin.x && p.truth.x < f.origin.x + f.width / 32 && p.truth.y >= f.origin.y && p.truth.y < f.origin.y + f.height / 32) inView++;
+      }
+    }
     slow.tick(world, p.t, p.truth, cfg.live.remoteSigmaM);
     const s = world.sample();
+    onTick?.({ t: p.t, truth: p.truth, robot: p.robot, est: p.est, driver, sample: s }); // diagnostics
     if (s.t <= WARMUP_MS) continue;
     for (const id of ids) {
       const e = s.err[id];
@@ -208,6 +233,8 @@ export function runPerceptionBench({ profile = 'vlm', seed = 1, seconds = 60, pa
     badSpanS: (() => { const b = seen.filter(([, e]) => e > OUT_M); return b.length ? [b[0][0] / 1000, b.at(-1)[0] / 1000] : null; })(),
     detOutliers: st.local.outliers, detHits: st.local.hits, detFrames: st.local.frames,
     slow: { ...slow.stats },
+    camera: moving ? { ...st.camera, inView: viewTicks ? inView / viewTicks : null } : null,
+    lastError: st.lastError, // the driver swallows detector errors: a non-null here means a broken run
     wallMs,
   };
 }
@@ -281,6 +308,7 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
     if (o.json) writeFileSync(o.json, JSON.stringify(rows, null, 2));
   } else {
     const rows = o.seeds.map((seed) => runPerceptionBench({ profile: o.profile, seed, seconds: o.seconds, patch: o.patch, stress: o.stress }));
+    for (const r of rows) if (r.lastError) console.error(`seed ${r.seed}: driver error: ${r.lastError}`);
     console.log(`\nPerception bench: profile ${o.profile}, ${o.seconds} s closed loop, sim time${o.stress.length ? `, stress ${o.stress.join('+')}` : ''}${Object.keys(o.patch).length ? `, patch ${JSON.stringify(o.patch)}` : ''}`);
     console.log(`${'seed'.padEnd(6)}${lpad('adapt', 8)}${lpad('rewind', 8)}${lpad('naive', 8)}${lpad('>1m s', 7)}${lpad('good', 6)}${lpad('out', 6)}${lpad('lock#', 7)}${lpad('lock s', 8)}${lpad('med', 6)}${lpad('max', 6)}${lpad('det out', 9)}${lpad('wall s', 8)}`);
     for (const r of rows) {
@@ -288,6 +316,12 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
     }
     const med = (k) => median(rows.map((r) => r[k]));
     console.log(`${'median'.padEnd(6)}${lpad(cm(med('adaptive')), 8)}${lpad(cm(med('rewind')), 8)}${lpad(cm(med('naive')), 8)}${lpad(med('over1s').toFixed(1), 7)}${lpad(med('good'), 6)}${lpad(med('out'), 6)}${lpad(med('lockCount'), 7)}${lpad(med('lockTotalS').toFixed(1), 8)}`);
+    if (rows[0].camera) {
+      // Moving camera: how far the pose the robot used was from the truth, and how often the ball was in view.
+      const c = (r) => r.camera;
+      console.log(`camera: pose error p50 / p95 / max (cm), ball in view, registered frames`);
+      for (const r of rows) console.log(`  ${String(r.seed).padEnd(4)}${lpad(cm(c(r).poseErrM.p50), 7)}${lpad(cm(c(r).poseErrM.p95), 7)}${lpad(cm(c(r).poseErrM.max), 7)}${lpad((100 * c(r).inView).toFixed(0) + '%', 7)}${lpad(c(r).map ? `${c(r).map.registered}/${c(r).frames}` : '-', 12)}`);
+    }
     const sum = (k) => rows.reduce((a, r) => a + r[k], 0);
     console.log(`${'total'.padEnd(6)}${lpad('', 24)}${lpad(sum('over1s').toFixed(1), 7)}${lpad(sum('good'), 6)}${lpad(sum('out'), 6)}${lpad(sum('lockCount'), 7)}${lpad(sum('lockTotalS').toFixed(1), 8)}`);
     if (o.json) writeFileSync(o.json, JSON.stringify({ opts: o, rows }, null, 2));

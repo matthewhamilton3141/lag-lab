@@ -103,7 +103,7 @@ export function detectLocal(frame, {
   maxAreaRatio = 2.5,
 } = {}) {
   const small = downsample2x(frame);
-  const ppm = FRAME.pxPerM * (small.width / FRAME.width); // 16 px per m at the default size
+  const ppm = (frame.pxPerM ?? FRAME.pxPerM) * (small.width / frame.width); // 16 px per m at the default size
   const ballArea = Math.PI * (radiusM * ppm) ** 2;
   const blobs = findBlobs(small, threshold)
     .filter((b) => b.area >= minAreaRatio * ballArea && b.area <= maxAreaRatio * ballArea);
