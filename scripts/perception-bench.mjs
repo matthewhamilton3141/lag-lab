@@ -20,6 +20,9 @@
 //     only estimator-side changes show up here). Prints each file's adaptive / rewind rmse
 //     and the medians; the baseline is adaptive 15.4 cm median.
 // --patch: a config patch over the profile (e.g. '{"live":{"localHint":"own"}}').
+// --twin-rate <0..1>: how often the simulated VLM answers about the twin (default 0.1; live,
+//   Qwen2.5-VL picked a thin-ringed twin 37-75% of the time on some seeds).
+// --twin-style <json>: how the twin is drawn, e.g. '{"ringGray":225}' (a VLM can tell it apart).
 // --stress <list>: harder scenes, comma-separated, each breaking one assumption:
 //     nohighlight   every dark ball is drawn without its specular spot (appearance cues)
 //     movingsquare  a dark square that wanders at 0.5 m/s (static-scenery assumptions)
@@ -146,7 +149,7 @@ function createSlowSensor(seed, p, decoyAt = null, twinRate = 0, camera = null) 
 /** One closed-loop run. Returns the metrics for one seed. */
 export const STRESS = ['nohighlight', 'movingsquare', 'twin'];
 
-export function runPerceptionBench({ profile = 'vlm', seed = 1, seconds = 60, patch = {}, stress = [], onTick = null } = {}) {
+export function runPerceptionBench({ profile = 'vlm', seed = 1, seconds = 60, patch = {}, stress = [], twinStyle = null, twinRate = 0.1, onTick = null } = {}) {
   for (const k of stress) if (!STRESS.includes(k)) throw new Error(`unknown stress ${k} (${STRESS.join(', ')})`);
   if (stress.includes('movingsquare') && stress.includes('twin')) throw new Error('movingsquare and twin: pick one');
   const P = PROFILES[profile];
@@ -170,7 +173,8 @@ export function runPerceptionBench({ profile = 'vlm', seed = 1, seconds = 60, pa
     for (let k = 0; k < 2000; k++) decoy.step(TICK_MS, null);
   }
   const highlight = !stress.includes('nohighlight');
-  const extras = (o) => (decoyKind ? [{ kind: decoyKind, ...decoyPos.get(o.t) }] : null);
+  // twinStyle: how the twin is drawn (scene.js ball styles), e.g. { ringGray: 225 } for one a VLM can tell apart.
+  const extras = (o) => (decoyKind ? [{ kind: decoyKind, ...(decoyKind === 'ball' ? twinStyle ?? {} : {}), ...decoyPos.get(o.t) }] : null);
   const render = (o) => renderFrame({ ...o, highlight, extras: extras(o) });
   const renderCamera = (o) => renderCameraFrame({ ...o, highlight, extras: extras(o) });
   const moving = cfg.live?.camera?.mode === 'robot';
@@ -182,7 +186,7 @@ export function runPerceptionBench({ profile = 'vlm', seed = 1, seconds = 60, pa
     nowMs: () => fake, // compute time 0: deterministic release times
   });
   let decoyNow = null;
-  const slow = createSlowSensor(seed, P.slow, decoyKind === 'ball' ? () => decoyNow : null, decoyKind === 'ball' ? 0.1 : 0, moving ? driver : null);
+  const slow = createSlowSensor(seed, P.slow, decoyKind === 'ball' ? () => decoyNow : null, decoyKind === 'ball' ? twinRate : 0, moving ? driver : null);
   let inView = 0, viewTicks = 0;
   const truthAt = new Map();
   const fastSeen = []; // [tCapture, err] of local readings handed to the estimators
@@ -309,6 +313,8 @@ function parseArgs(argv) {
     else if (a === '--patch') { o.patch = JSON.parse(v); i++; }
     else if (a === '--json') { o.json = v; i++; }
     else if (a === '--stress') { o.stress = v.split(',').filter(Boolean); i++; }
+    else if (a === '--twin-style') { o.twinStyle = JSON.parse(v); i++; }
+    else if (a === '--twin-rate') { o.twinRate = Number(v); i++; }
     else if (a === '--replay') o.replay = true;
     else if (a === '--quiet') o.quiet = true;
     else throw new Error(`unknown flag ${a}`);
@@ -324,7 +330,7 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
     console.log(`replay, 30 Grounding DINO recordings: adaptive median ${cm(median(rows.map((r) => r.adaptive)))} cm, rewind median ${cm(median(rows.map((r) => r.rewind)))} cm`);
     if (o.json) writeFileSync(o.json, JSON.stringify(rows, null, 2));
   } else {
-    const rows = o.seeds.map((seed) => runPerceptionBench({ profile: o.profile, seed, seconds: o.seconds, patch: o.patch, stress: o.stress }));
+    const rows = o.seeds.map((seed) => runPerceptionBench({ profile: o.profile, seed, seconds: o.seconds, patch: o.patch, stress: o.stress, twinStyle: o.twinStyle ?? null, twinRate: o.twinRate ?? 0.1 }));
     for (const r of rows) if (r.lastError) console.error(`seed ${r.seed}: driver error: ${r.lastError}`);
     console.log(`\nPerception bench: profile ${o.profile}, ${o.seconds} s closed loop, sim time${o.stress.length ? `, stress ${o.stress.join('+')}` : ''}${Object.keys(o.patch).length ? `, patch ${JSON.stringify(o.patch)}` : ''}`);
     console.log(`${'seed'.padEnd(6)}${lpad('adapt', 8)}${lpad('rewind', 8)}${lpad('naive', 8)}${lpad('>1m s', 7)}${lpad('good', 6)}${lpad('out', 6)}${lpad('lock#', 7)}${lpad('lock s', 8)}${lpad('med', 6)}${lpad('max', 6)}${lpad('det out', 9)}${lpad('wall s', 8)}`);

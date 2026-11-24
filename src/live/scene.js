@@ -37,10 +37,14 @@ export function sceneLayout(seed = 1) {
  *   highlight (default true): false draws every dark ball without its specular spot.
  *   extras (default none): moving objects drawn over the static scene, before the target
  *   (stress tests, scripts/perception-bench.mjs): 'ball' = a twin of the target (same
- *   shading and shadow), 'square' = a dark square like the static ones.
+ *   shading and shadow), 'square' = a dark square like the static ones. A 'ball' may carry
+ *   a style: bodyGray / rimGray (another shade), stripes (n lighter bands, stripeGray, 75 by
+ *   default: still darker than the local detector's threshold, so to it a ball is a ball),
+ *   ringGray (a light ring from ringFrom x radius, 0.72, to the edge).
+ *   targetStyle (default none): the same style for the target itself.
  * @returns {{width:number, height:number, data:Uint8Array}} row-major gray, 0 = black
  */
-export function renderFrame({ seed = 1, t = 0, x, y, noise = true, highlight = true, extras = null } = {}) {
+export function renderFrame({ seed = 1, t = 0, x, y, noise = true, highlight = true, extras = null, targetStyle = null } = {}) {
   const { base } = staticFor(seed);
   const img = new Float32Array(base); // copy
   const tg = SCENE.target;
@@ -48,11 +52,12 @@ export function renderFrame({ seed = 1, t = 0, x, y, noise = true, highlight = t
   for (const e of extras ?? []) {
     if (!Number.isFinite(e?.x) || !Number.isFinite(e?.y)) continue;
     if (e.kind === 'square') drawSquare(img, e.x, e.y, SCENE.distractors.squares.sideM, SCENE.distractors.squares.gray);
-    else { drawShadow(img, e.x, e.y); drawBall(img, e.x, e.y, tg.radiusM, tg.bodyGray, tg.rimGray, hl); }
+    else { drawShadow(img, e.x, e.y); drawBall(img, e.x, e.y, tg.radiusM, e.bodyGray ?? tg.bodyGray, e.rimGray ?? tg.rimGray, hl, e); }
   }
   if (Number.isFinite(x) && Number.isFinite(y)) {
     drawShadow(img, x, y);
-    drawBall(img, x, y, tg.radiusM, tg.bodyGray, tg.rimGray, hl);
+    const st = targetStyle ?? {};
+    drawBall(img, x, y, tg.radiusM, st.bodyGray ?? tg.bodyGray, st.rimGray ?? tg.rimGray, hl, targetStyle);
   }
   // Writing through a clamped view rounds and clamps to 0..255 natively.
   const out = new Uint8ClampedArray(W * H);
@@ -237,7 +242,9 @@ function box(cx, cy, r) {
 const cover = (dist, r) => Math.min(1, Math.max(0, r - dist + 0.5)); // 1 px anti-aliased edge
 
 /** Dark-to-rim shading toward the bottom-right plus a specular spot (SCENE.target). */
-function drawBall(img, xm, ym, rm, body, rim, highlight) {
+function drawBall(img, xm, ym, rm, body, rim, highlight, style = null) {
+  const stripes = style?.stripes ?? 0, stripeGray = style?.stripeGray ?? 75;
+  const ringGray = style?.ringGray ?? null, ringFrom = style?.ringFrom ?? 0.72;
   const cx = xm * PX, cy = ym * PX, r = rm * PX;
   const hx = cx - 0.35 * r, hy = cy - 0.35 * r, hr = 0.25 * r;
   const { x0, x1, y0, y1 } = box(cx, cy, r);
@@ -250,6 +257,10 @@ function drawBall(img, xm, ym, rm, body, rim, highlight) {
       const along = (dx + dy) / (Math.SQRT2 * r);
       const tt = Math.min(1, Math.max(0, 0.5 * Math.min(d / r, 1) + 0.5 * along));
       let shade = body + (rim - body) * tt;
+      // Bands across the ball (style.stripes): every other band is lifted to stripeGray.
+      if (stripes > 0 && Math.floor(((dy + r) / (2 * r)) * (2 * stripes)) % 2 === 1) shade = Math.max(shade, stripeGray);
+      // A light ring at the edge (style.ringGray): the detector sees a smaller dark disc.
+      if (ringGray != null && d > ringFrom * r) shade = ringGray;
       if (highlight != null) {
         const hcov = cover(Math.hypot(px + 0.5 - hx, py + 0.5 - hy), hr);
         shade += (highlight - shade) * hcov;

@@ -348,4 +348,32 @@ Registering the position alone is no better than odometry: a heading error of a 
 
 `node scripts/perception-bench.mjs --patch '{"live":{"sceneryMap":true,"localAppearance":true,"localIdentity":true,"camera":{"mode":"robot","odometry":{"scale":0.03,"walkM2PerM":0.0004,"jitterM":0.01},"register":{"radiusPx":3}}},"estimators":{"localCheck":null}}'` reproduces the registered row. The bench prints a camera table (pose error, time the ball was in view).
 
+## A live twin: identity needs a slow sensor that knows which one
+
+The twin in the bench is simulated, and so is the VLM's knowledge of which ball is the target: it answers about the twin 10% of the time. Live, the question is whether a real VLM can tell them apart. It can't, if they are identical. So the live twin (`split-brain.mjs --twin '<style>'`) is drawn with a mark that the local detector, a dark-blob finder, mostly can't see, and the real VLM is asked for "the black ball" as usual. First, offline, which mark does the VLM see (Qwen2.5-VL-3B, the robot camera's crop at 2x, target and twin both in view, how often its top box is the target / the twin)?
+
+| Twin drawn | VLM: target / twin | Local side fooled (bench, no identity, >1 m off) |
+|---|---|---|
+| identical | 8 / 12 of 20 | 277 s |
+| darker gray (body 58), or striped | 6-11 / 8-14 of 20 | |
+| thin white ring at its edge (from 0.9 R) | 25 / 15 of 40 | 24.5 s |
+| ring from 0.85 R | 31 / 9 of 40 | 5.5 s |
+| ring from 0.72 R | 20 / 0 of 20 | 0 s (the local checks reject it) |
+
+What the cheap detector can't see, a 3B VLM barely sees either: a mark is either visible to both or to neither. The live runs use the thin ring (5 seeds x 60 s each, `data/recordings/vlm/twin/`; adaptive rmse, cm):
+
+| Live, thin-ring twin | Seeds 1-5 | Local readings on the twin | VLM answers on target / twin |
+|---|---|---|---|
+| fixed camera, scenery + appearance | 4.5 / 4.1 / 3.7 / 5.7 / 1.6 | 0-6 per run | 9-27 / 8-27 |
+| fixed camera, + identity | 4.9 / **379** / 1.7 / **1047** / **184** | up to 1000 | 11-25 / 6-27 |
+| moving camera, everything but identity | 5.7 / 4.8 / 3.0 / 6.1 / 2.9 | 0-8 | 10-41 / 1-18 |
+| moving camera, everything on | 5.9 / 4.7 / **42.9** / 6.0 / **151** | up to 359 | 14-38 / 1-14 |
+
+Live, the local checks were rarely fooled by the ringed twin. Identity was the problem. The VLM picked the twin on 14-88% of its answers, depending on the seed (seed 4, fixed: 27 of 38). Once its votes went to the twin, identity dragged a fast detector that had been right onto it. In the bench the opposite holds (the local side is fooled, the votes are right), and there identity is the fix. The rule: identity from late answers pays only when the slow sensor is better at *which one* than the fast detector's own rule. Two guards were tried and not kept:
+
+- **Dominance** (no opinion unless the leader has twice the runner-up's votes) hurt in the bench (13.1 -> 33.5 s >1 m off) and didn't help live (2 of 5 seeds still failed, with either camera). Votes split after every encounter by design, so the contested cases went back to a local rule that was following the twin.
+- **Vote purity** can't tell a sensor that is reliably wrong from one that is reliably right. On the moving camera's seed 3 the VLM chose the twin 30 times out of 34: purity 1.0.
+
+The bench can now play a confused VLM (`--twin-rate 0.45`). There, nothing works, with or without identity: 277 s without it, 359 s with it. When both sensors are confused, no fusion rule can fix it. Two other things the live runs showed. Qwen2.5-VL always returns a box, so "nothing in this frame" (`absentVotes`) never fired live, and neither did the search: they need a model or a prompt that can say "not here".
+
 Other clips: `node scripts/make-clip.mjs` renders the before/after clips of the simulated scene (`node scripts/sim-recordings.mjs` first, for the two simulated ones). `docs/prior-art.md` is a sourced brief on what these techniques are called in tracking, robotics and games.

@@ -172,3 +172,16 @@ test('perception bench, turning camera with a drifting gyro: registration holds 
   assert.ok(b.camera.yawErrDeg.p95 < 0.3 && b.camera.poseErrM.p95 < 0.03, JSON.stringify({ yaw: b.camera.yawErrDeg, pose: b.camera.poseErrM }));
   assert.ok(b.adaptive < 0.08 && b.out === 0, JSON.stringify({ adaptive: b.adaptive, out: b.out }));
 });
+
+test('ball styles: a thin white ring still reads as a ball-sized dark blob to the local detector', async () => {
+  const { findBlobs } = await import('../src/live/localDetector.js');
+  const at = { x: 8, y: 5 };
+  const plain = renderFrame({ seed: 1, t: 0, ...at, noise: false });
+  assert.deepEqual(renderFrame({ seed: 1, t: 0, ...at, noise: false, targetStyle: {} }).data, plain.data, 'an empty style changes nothing');
+  const ringed = renderFrame({ seed: 1, t: 0, ...at, noise: false, targetStyle: { ringGray: 225, ringFrom: 0.9 } });
+  const ballArea = Math.PI * (0.3 * 16) ** 2;
+  const blob = (f) => findBlobs(downsample2x(f), 80).find((b) => Math.hypot(b.cx / 16 - at.x, b.cy / 16 - at.y) < 0.2);
+  const a = blob(plain), b = blob(ringed);
+  assert.ok(a && b, 'both found');
+  assert.ok(b.area < a.area && b.area >= 0.4 * ballArea, `${b.area} vs ${a.area}`);
+});
