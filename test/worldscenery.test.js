@@ -134,3 +134,41 @@ test('moving camera: the slow model gets the crop upscaled 2x, and its answer la
   await run({ mode: 'robot', remoteScale: 1 });
   assert.deepEqual(sizes[0], [320, 192]);
 });
+
+test('turning camera: a 90 degree frame is the world turned about pixel centres', () => {
+  const full = renderFrame({ seed: 3, t: 0, ...OFF, noise: false });
+  const cam = renderCameraFrame({ seed: 3, t: 0, ...OFF, noise: false, origin: { x: 10, y: 2, heading: Math.PI / 2 }, widthPx: 40, heightPx: 24 });
+  // centre (u + .5, v + .5) -> (320, 64) + R90 (u + .5, v + .5) = (320 - v - .5, 64 + u + .5): pixel (319 - v, 64 + u)
+  for (let v = 0; v < 24; v++) for (let u = 0; u < 40; u++) {
+    assert.ok(Math.abs(cam.data[v * 40 + u] - full.data[(64 + u) * 640 + 319 - v]) <= 1, `${u},${v}`);
+  }
+});
+
+test('turning camera: registration recovers a wrong heading and position', () => {
+  const map = createWorldSceneryMap({ register: { radiusPx: 3, angleStepRad: 0.01 } });
+  const pose = (k) => ({ x: 4 + 0.02 * k, y: 3 + 0.013 * k, heading: 0.3 + 0.004 * k });
+  let t = 0;
+  for (let k = 0; k < 40; k++, t += 33) {
+    const s = downsample2x(renderCameraFrame({ seed: 1, t, ...OFF, origin: pose(k) }));
+    map.view(s, pose(k));
+    map.update(s, t);
+  }
+  const o = pose(40);
+  const s = downsample2x(renderCameraFrame({ seed: 1, t, ...OFF, origin: o }));
+  // 0.6 degrees and 4 cm off; the centre stays put while the heading turns, so compare centres.
+  const centre = (p) => ({ x: p.x + Math.cos(p.heading) * 5 - Math.sin(p.heading) * 3, y: p.y + Math.sin(p.heading) * 5 + Math.cos(p.heading) * 3 });
+  const got = map.view(s, { x: o.x + 0.04, y: o.y - 0.02, heading: o.heading + 0.01 });
+  assert.ok(Math.abs(got.heading - o.heading) < 0.002, `heading off by ${got.heading - o.heading}`);
+  const a = centre(got), b = centre(o);
+  assert.ok(Math.hypot(a.x - b.x, a.y - b.y) < 0.006, `centre off by ${a.x - b.x}, ${a.y - b.y}`);
+});
+
+test('perception bench, turning camera with a drifting gyro: registration holds heading and position', () => {
+  const live = { sceneryMap: true, localAppearance: true, localIdentity: true };
+  const odometry = { scale: 0.03, walkM2PerM: 0.0004, jitterM: 0.01, yawScale: 0.02, yawBiasRadPerS: 0.01, yawWalkRad2PerS: 0.0001 };
+  const run = (register) => runPerceptionBench({ seed: 2, seconds: 20, patch: { live: { ...live, camera: { mode: 'robot', heading: 'velocity', odometry, register } }, estimators: { localCheck: null } } });
+  const a = run(null), b = run({ radiusPx: 3 });
+  assert.ok(a.camera.yawErrDeg.p50 > 3 && a.camera.poseErrM.p50 > 0.1, JSON.stringify({ yaw: a.camera.yawErrDeg, pose: a.camera.poseErrM }));
+  assert.ok(b.camera.yawErrDeg.p95 < 0.3 && b.camera.poseErrM.p95 < 0.03, JSON.stringify({ yaw: b.camera.yawErrDeg, pose: b.camera.poseErrM }));
+  assert.ok(b.adaptive < 0.08 && b.out === 0, JSON.stringify({ adaptive: b.adaptive, out: b.out }));
+});

@@ -57,6 +57,13 @@
 //   target yet and sees more than one candidate track, the robot stays put (world.setHold),
 //   so a start-up guess can't drive the real target out of view before the late answers
 //   have voted. At most maxMs (default 10000) of holding in all.
+//   heading: 'fixed' (default: the frame's axes stay the world's) | 'velocity': the body turns
+//   toward where it is going at up to turnRadPerS (1.5), when moving faster than turnMinSpeed
+//   (0.3 m/s), and the camera turns with it. Odometry then has a gyro: yawScale, yawBiasRadPerS
+//   and yawWalkRad2PerS (variance per second), and each step is integrated with odometry's
+//   heading, so a heading error bends the path. Registration also refines the heading
+//   (register.angleStepRad, 0.01 by default when turning). Poses carry the heading, so late
+//   answers are turned into the world with the heading at capture too.
 //   remoteScale (default 2): the frame sent to the slow model is upscaled this many times
 //   (nearest neighbour; pxPerM scaled to match). Qwen2.5-VL on the 320 x 192 crop: median
 //   error 97.5 cm, 12 of 16 answers >0.5 m off; the same crops at 2x: 1.5 cm, 1 of 16.
@@ -74,7 +81,7 @@ import { LIVE_DEFAULTS } from './protocol.js';
 import { createSchedule } from '../sim/sensors.js';
 import { renderFrame as defaultRender } from './scene.js';
 import { detectLocal as defaultDetect } from './localDetector.js';
-import { createSceneryMap, detectWithScenery } from './sceneryMap.js';
+import { createSceneryMap, detectWithScenery, frameToWorld, worldToFrame } from './sceneryMap.js';
 import { createAppearanceDetector, createAppearanceJudge } from './appearance.js';
 import { createIdentityTracker } from './identity.js';
 import { createWorldSceneryMap } from './worldSceneryMap.js';
@@ -141,16 +148,24 @@ export function createLiveDriver({
 
   const CAMERA_DEFAULTS = {
     mode: 'fixed', widthPx: 320, heightPx: 192,
-    odometry: { scale: 0, walkM2PerM: 0, jitterM: 0 },
+    odometry: { scale: 0, walkM2PerM: 0, jitterM: 0, yawScale: 0, yawBiasRadPerS: 0, yawWalkRad2PerS: 0 },
     register: null, worldMap: true, convertAt: 'capture', holdUntilIdentified: null, search: null, remoteScale: 2,
+    heading: 'fixed', turnRadPerS: 1.5, turnMinSpeed: 0.3,
   };
   const SEARCH_DEFAULTS = { lostAfter: 2, lostMs: 1000, dwellMs: 4000, overlap: 0.2, arriveM: 0.5 };
   /** live.camera with defaults, or null for the fixed camera. */
   function cameraConfig() {
     const c = cfg.live.camera;
     if (!c || c.mode !== 'robot') return null;
-    return { ...CAMERA_DEFAULTS, ...c, odometry: { ...CAMERA_DEFAULTS.odometry, ...(c.odometry ?? {}) } };
+    const out = { ...CAMERA_DEFAULTS, ...c, odometry: { ...CAMERA_DEFAULTS.odometry, ...(c.odometry ?? {}) } };
+    out.turning = out.heading === 'velocity';
+    // A turning camera's registration also refines the heading (unless told otherwise).
+    if (out.turning && out.register && out.register.angleStepRad === undefined) out.register = { ...out.register, angleStepRad: 0.01 };
+    return out;
   }
+  const wrapAngle = (a) => Math.atan2(Math.sin(a), Math.cos(a));
+  /** R(h) (x, y) */
+  const rot = (h, x, y) => (h ? { x: Math.cos(h) * x - Math.sin(h) * y, y: Math.sin(h) * x + Math.cos(h) * y } : { x, y });
 
   /** Track the robot's odometry (every tick) for a moving camera. */
   function trackPose(p) {
@@ -164,14 +179,33 @@ export function createLiveDriver({
         corr: { x: 0, y: 0 },                   // registration's correction on top of odometry
         poses: createPoseHistory({ historyMs: 30000 }),
         err: [], regShift: [], frames: 0,
+        // heading 'velocity': the true heading, odometry's, registration's correction on top
+        trueH: 0, odoH: 0, corrH: 0, yawRng: streamFor(cfg.seed, 'camera:yaw'), yawErr: [],
         heldMs: 0, holding: false, lastHoldT: null, // holdUntilIdentified
         // search: absent answers since the last answer that found something, the search
         search: { streak: 0, firstAbsentT: null, lastFound: null, active: false, goal: null, queue: [], arriveT: null, losses: 0, ms: 0, views: 0, lastT: null },
       };
     }
     const o = cc.odometry;
-    const dx = p.robot.x - cam.lastTrue.x, dy = p.robot.y - cam.lastTrue.y;
+    let dx = p.robot.x - cam.lastTrue.x, dy = p.robot.y - cam.lastTrue.y;
     const d = Math.hypot(dx, dy);
+    if (cc.turning) {
+      // The body turns toward where it is going, at most turnRadPerS; a gyro measures the turn
+      // with a scale error, a bias and a random walk.
+      const dt = TICK_MS / 1000;
+      const sp = Math.hypot(p.robot.vx ?? 0, p.robot.vy ?? 0);
+      let dh = 0;
+      if (sp > cc.turnMinSpeed) {
+        const lim = cc.turnRadPerS * dt;
+        dh = Math.max(-lim, Math.min(lim, wrapAngle(Math.atan2(p.robot.vy, p.robot.vx) - cam.trueH)));
+      }
+      cam.trueH = wrapAngle(cam.trueH + dh);
+      cam.odoH += dh * (1 + o.yawScale) + o.yawBiasRadPerS * dt
+        + (o.yawWalkRad2PerS > 0 ? cam.yawRng.normal(0, Math.sqrt(o.yawWalkRad2PerS * dt)) : 0);
+      // Wheel odometry measures the step in the body frame and integrates it with ITS heading:
+      // a heading error turns every step the wrong way.
+      ({ x: dx, y: dy } = rot(cam.odoH - cam.trueH, dx, dy));
+    }
     cam.odo.x += dx * (1 + o.scale);
     cam.odo.y += dy * (1 + o.scale);
     if (o.walkM2PerM > 0 && d > 0) {
@@ -300,7 +334,11 @@ export function createLiveDriver({
       const o = cam?.poses.at(tCapture);
       if (!o) return false;
       const W = cc.widthPx / 32, H = cc.heightPx / 32, m = Math.min(0.3, W / 4, H / 4); // a margin: the edge may be missed
-      inside = (q) => q.x >= o.x + m && q.x <= o.x + W - m && q.y >= o.y + m && q.y <= o.y + H - m;
+      if (cc.turning) {
+        inside = (q) => { const f = worldToFrame(o, q); return f.x >= m && f.x <= W - m && f.y >= m && f.y <= H - m; };
+      } else {
+        inside = (q) => q.x >= o.x + m && q.x <= o.x + W - m && q.y >= o.y + m && q.y <= o.y + H - m;
+      }
     }
     id.absent(tCapture, inside);
     absentCount++;
@@ -372,7 +410,8 @@ export function createLiveDriver({
       nextView(s);
     }
     if (!s.active || !last.estOrigin) return;
-    const here = { x: last.estOrigin.x + cam.half.x, y: last.estOrigin.y + cam.half.y };
+    const hh = rot(last.estOrigin.heading || 0, cam.half.x, cam.half.y);
+    const here = { x: last.estOrigin.x + hh.x, y: last.estOrigin.y + hh.y };
     if (s.arriveT === null && Math.hypot(here.x - s.goal.x, here.y - s.goal.y) <= so.arriveM) s.arriveT = t;
     if (s.arriveT !== null && t - s.arriveT >= so.dwellMs) nextView(s);
   }
@@ -405,13 +444,19 @@ export function createLiveDriver({
     let frame, estOrigin = null, trueOrigin = null;
     if (cc && cam) {
       const half = { x: cc.widthPx / 2 / 32, y: cc.heightPx / 2 / 32 };
-      trueOrigin = { x: p.robot.x - half.x, y: p.robot.y - half.y };
+      // The frame's top-left corner: the centre minus the turned half-size.
+      const th = rot(cc.turning ? cam.trueH : 0, half.x, half.y);
+      trueOrigin = { x: p.robot.x - th.x, y: p.robot.y - th.y };
+      if (cc.turning) trueOrigin.heading = cam.trueH;
       frame = renderCamera({ seed: cfg.seed, t, x: p.truth.x, y: p.truth.y, origin: trueOrigin, widthPx: cc.widthPx, heightPx: cc.heightPx });
       const j = cc.odometry.jitterM;
+      const hEst = cc.turning ? wrapAngle(cam.odoH + cam.corrH) : 0;
+      const eh = rot(hEst, half.x, half.y);
       estOrigin = {
-        x: cam.odo.x + cam.corr.x - half.x + (j > 0 ? cam.rng.normal(0, j) : 0),
-        y: cam.odo.y + cam.corr.y - half.y + (j > 0 ? cam.rng.normal(0, j) : 0),
+        x: cam.odo.x + cam.corr.x - eh.x + (j > 0 ? cam.rng.normal(0, j) : 0),
+        y: cam.odo.y + cam.corr.y - eh.y + (j > 0 ? cam.rng.normal(0, j) : 0),
       };
+      if (cc.turning) estOrigin.heading = hEst;
       cam.half = half;
     } else {
       frame = renderFrame({ seed: cfg.seed, t, x: p.truth.x, y: p.truth.y });
@@ -436,9 +481,9 @@ export function createLiveDriver({
         } else {
           // Plain detectors work in the frame's own meters: move the hint in, the result out.
           const o = estOrigin ?? { x: 0, y: 0 };
-          const local = estOrigin ? { ...opts, hint: hint ? { x: hint.x - o.x, y: hint.y - o.y } : null } : opts;
+          const local = estOrigin ? { ...opts, hint: hint ? worldToFrame(o, hint) : null } : opts;
           det = c ? c.appearance.detect(frame, local) : detectLocal(frame, local);
-          if (det && estOrigin) det = { ...det, x: det.x + o.x, y: det.y + o.y };
+          if (det && estOrigin) det = { ...det, ...frameToWorld(o, det.x, det.y) };
         }
       } catch (err) {
         lastInjectError = `local: ${err?.message ?? err}`;
@@ -461,10 +506,17 @@ export function createLiveDriver({
     if (cc && cam && estOrigin) {
       // This frame's pose: into the history (for late answers about it), and the
       // registration's correction kept on top of odometry for the next frame.
-      cam.corr = { x: estOrigin.x + cam.half.x - cam.odo.x, y: estOrigin.y + cam.half.y - cam.odo.y };
+      const hh = rot(estOrigin.heading || 0, cam.half.x, cam.half.y);
+      cam.corr = { x: estOrigin.x + hh.x - cam.odo.x, y: estOrigin.y + hh.y - cam.odo.y };
+      if (cc.turning) {
+        cam.corrH = wrapAngle(estOrigin.heading - cam.odoH);
+        push(cam.yawErr, Math.abs(wrapAngle(estOrigin.heading - cam.trueH)));
+      }
       cam.poses.add(t, estOrigin);
       cam.frames++;
-      push(cam.err, Math.hypot(estOrigin.x - trueOrigin.x, estOrigin.y - trueOrigin.y));
+      // Pose error: of the frame's CENTRE (the corner moves with the heading).
+      const th2 = rot(trueOrigin.heading || 0, cam.half.x, cam.half.y);
+      push(cam.err, Math.hypot(estOrigin.x + hh.x - trueOrigin.x - th2.x, estOrigin.y + hh.y - trueOrigin.y - th2.y));
       last.estOrigin = { ...estOrigin };
     }
     if (cam) searchStep(cc, t);
@@ -510,7 +562,7 @@ export function createLiveDriver({
     if (!cam) return null;
     if (cc?.convertAt === 'arrival') {
       const o = last.estOrigin;
-      return o ? { x: q.x + o.x, y: q.y + o.y } : null;
+      return o ? frameToWorld(o, q.x, q.y) : null;
     }
     return cam.poses.toWorld(tCapture, q);
   }
@@ -539,6 +591,7 @@ export function createLiveDriver({
       camera: cam ? {
         frames: cam.frames,
         poseErrM: { p50: pct(cam.err, 0.5), p95: pct(cam.err, 0.95), max: cam.err.length ? Math.max(...cam.err) : null },
+        yawErrDeg: cam.yawErr.length ? { p50: pct(cam.yawErr, 0.5) * 180 / Math.PI, p95: pct(cam.yawErr, 0.95) * 180 / Math.PI, max: Math.max(...cam.yawErr) * 180 / Math.PI } : null,
         map: checks?.map?.stats ? checks.map.stats() : null,
         heldMs: cam.heldMs,
         search: { losses: cam.search.losses, ms: cam.search.ms, views: cam.search.views, active: cam.search.active },

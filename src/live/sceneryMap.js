@@ -125,6 +125,26 @@ export function createSceneryMap(opts = {}) {
 }
 
 /**
+ * A point in a camera frame's own meters -> world meters, for a frame whose top-left corner is
+ * at `org` and whose axes are turned by org.heading (radians; absent or 0 = not turned).
+ */
+export function frameToWorld(org, x, y) {
+  const h = org.heading || 0;
+  if (!h) return { x: x + org.x, y: y + org.y };
+  const c = Math.cos(h), s = Math.sin(h);
+  return { x: org.x + c * x - s * y, y: org.y + s * x + c * y };
+}
+
+/** A world point -> that frame's own meters (the inverse of frameToWorld). */
+export function worldToFrame(org, p) {
+  const dx = p.x - org.x, dy = p.y - org.y;
+  const h = org.heading || 0;
+  if (!h) return { x: dx, y: dy };
+  const c = Math.cos(h), s = Math.sin(h);
+  return { x: c * dx + s * dy, y: c * dy - s * dx };
+}
+
+/**
  * detectLocal (localDetector.js) with a scenery map: same inputs, same output, and it
  * teaches the map this frame afterwards. The very first frame only seeds the map (null).
  * @param {{width:number, height:number, data:Uint8Array}} frame
@@ -135,8 +155,8 @@ export function createSceneryMap(opts = {}) {
  *   identity: a track identity tracker (identity.js createIdentityTracker), or null. With
  *     one, every candidate is tracked and, once late answers have voted, the target track's
  *     candidate is the reading (or none), not the one nearest the hint.
- *   origin: a moving camera's frame: the world position (meters) of its top-left corner, as
- *     estimated by the robot. With a world map (worldSceneryMap.js) it is refined first.
+ *   origin: a moving camera's frame: the world position (meters) of its top-left corner, and
+ *     its heading (radians, optional), as estimated by the robot. With a world map (worldSceneryMap.js) it is refined first.
  *     Default (0, 0): a fixed frame of the whole world.
  * @returns {{x:number, y:number}|null}  world meters
  */
@@ -162,10 +182,11 @@ export function detectWithScenery(frame, map, {
   let org = origin ?? { x: 0, y: 0 };
   const hintOk = hint && Number.isFinite(hint.x) && Number.isFinite(hint.y);
   if (typeof map.view === 'function') {
-    const hp = hintOk ? [{ cx: (hint.x - org.x) * ppm, cy: (hint.y - org.y) * ppm }] : [];
+    const hf = hintOk ? worldToFrame(org, hint) : null;
+    const hp = hf ? [{ cx: hf.x * ppm, cy: hf.y * ppm }] : [];
     org = map.view(small, org, hp, o.keepOutM * ppm);
   }
-  if (hintOk && (org.x !== 0 || org.y !== 0)) hint = { x: hint.x - org.x, y: hint.y - org.y };
+  if (hintOk && (org.x !== 0 || org.y !== 0 || org.heading)) hint = worldToFrame(org, hint);
   const bgImg = map.background();
   if (!bgImg || bgImg.width !== small.width || bgImg.height !== small.height) {
     // First frame: everything in it is scenery so far, except the roundest ball-sized blob
@@ -234,7 +255,7 @@ export function detectWithScenery(frame, map, {
   let best = null;
   let chosen = null;
   if (identity) {
-    identity.update(tMs, cands.map((b) => ({ x: b.cx / ppm + org.x, y: b.cy / ppm + org.y })));
+    identity.update(tMs, cands.map((b) => frameToWorld(org, b.cx / ppm, b.cy / ppm)));
     chosen = identity.pick();
     if (chosen !== null) best = chosen >= 0 ? cands[chosen] : null;
   }
@@ -264,5 +285,5 @@ export function detectWithScenery(frame, map, {
   if (best) keep.push({ cx: best.cx, cy: best.cy });
   if (okHint) keep.push({ cx: hint.x * ppm, cy: hint.y * ppm });
   map.update(small, tMs, keep, o.keepOutM * ppm);
-  return best ? { x: best.cx / ppm + org.x, y: best.cy / ppm + org.y } : null;
+  return best ? frameToWorld(org, best.cx / ppm, best.cy / ppm) : null;
 }

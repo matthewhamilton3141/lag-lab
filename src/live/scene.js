@@ -80,13 +80,14 @@ export function renderFrame({ seed = 1, t = 0, x, y, noise = true, highlight = t
 }
 
 /**
- * A moving camera's frame: a widthPx x heightPx window of the world (same pxPerM, top-down,
- * no rotation) whose top-left corner is at world `origin` (meters, any real number). The
+ * A moving camera's frame: a widthPx x heightPx window of the world (same pxPerM, top-down)
+ * whose top-left corner is at world `origin` (meters, any real number), its axes turned by
+ * origin.heading (radians, default 0): frame pixel (u, v) sees world pixel origin + R(heading) (u, v). The
  * world image is drawn without noise, resampled at the window's sub-pixel offset (bilinear),
  * and then gets this frame's own pixel noise. Outside the world: a plain wall (outsideGray).
  * Same (seed, t, x, y, origin) -> same pixels.
  * @param {object} opts  as renderFrame, plus:
- * @param {{x:number, y:number}} opts.origin  world position of the frame's top-left corner, meters
+ * @param {{x:number, y:number, heading?:number}} opts.origin  world position of the frame's top-left corner, meters, and its heading
  * @param {number} [opts.widthPx=320]
  * @param {number} [opts.heightPx=192]
  * @returns {{width:number, height:number, data:Uint8Array, pxPerM:number, origin:{x:number,y:number}}}
@@ -99,7 +100,20 @@ export function renderCameraFrame({ origin, widthPx = 320, heightPx = 192, noise
   const ix = Math.floor(ox), iy = Math.floor(oy), fx = ox - ix, fy = oy - iy;
   const w00 = (1 - fx) * (1 - fy), w10 = fx * (1 - fy), w01 = (1 - fx) * fy, w11 = fx * fy;
   const px = (x, y) => (x >= 0 && x < W && y >= 0 && y < H ? src[y * W + x] : outsideGray);
-  for (let v = 0; v < heightPx; v++) {
+  const hd = origin.heading || 0;
+  if (hd !== 0) {
+    // A turned camera: frame pixel centre (u + 0.5, v + 0.5) sees world point
+    // origin + R(heading) (u + 0.5, v + 0.5); pixel indices are centres minus 0.5.
+    const c = Math.cos(hd), sn = Math.sin(hd);
+    for (let v = 0; v < heightPx; v++) {
+      for (let u = 0; u < widthPx; u++) {
+        const X = ox + c * (u + 0.5) - sn * (v + 0.5) - 0.5, Y = oy + sn * (u + 0.5) + c * (v + 0.5) - 0.5;
+        const x = Math.floor(X), y = Math.floor(Y), ax = X - x, ay = Y - y;
+        out[v * widthPx + u] = (1 - ax) * (1 - ay) * px(x, y) + ax * (1 - ay) * px(x + 1, y)
+          + (1 - ax) * ay * px(x, y + 1) + ax * ay * px(x + 1, y + 1);
+      }
+    }
+  } else for (let v = 0; v < heightPx; v++) {
     const y = iy + v;
     const inY = y >= 0 && y + 1 < H;
     for (let u = 0; u < widthPx; u++) {

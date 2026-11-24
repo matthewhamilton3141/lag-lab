@@ -44,6 +44,7 @@ import { TICK_MS, mergeConfig } from '../src/contracts.js';
 import { createWorld } from '../src/sim/world.js';
 import { createLiveDriver } from '../src/live/driver.js';
 import { sceneLayout, renderFrame, renderCameraFrame } from '../src/live/scene.js';
+import { worldToFrame } from '../src/live/sceneryMap.js';
 import { createTarget } from '../src/sim/target.js';
 import { streamFor } from '../src/sim/rng.js';
 import { replayRecording } from '../src/sim/replay.js';
@@ -73,6 +74,13 @@ export const PROFILES = {
  * fool it), and answers in that frame's meters, which the driver converts to the world when
  * the answer arrives (driver.cameraToWorld: the pose at capture time, or at arrival).
  */
+/** Whether world point q is inside camera frame f (its true origin and heading). */
+function inFrame(f, q) {
+  if (!f.origin.heading) return q.x >= f.origin.x && q.x < f.origin.x + f.width / 32 && q.y >= f.origin.y && q.y < f.origin.y + f.height / 32;
+  const c = worldToFrame(f.origin, q);
+  return c.x >= 0 && c.x < f.width / 32 && c.y >= 0 && c.y < f.height / 32;
+}
+
 function createSlowSensor(seed, p, decoyAt = null, twinRate = 0, camera = null) {
   const rng = streamFor(seed, 'perception-bench:slow');
   // "Nothing found" answers (moving camera only) draw their lag from their own stream, so
@@ -109,11 +117,11 @@ function createSlowSensor(seed, p, decoyAt = null, twinRate = 0, camera = null) 
         nextCapture += p.periodMs;
         stats.captured++;
         // A moving camera sees its own window only (the object's centre inside the frame).
-        const seen = f ? (q) => q.x >= f.origin.x && q.x < f.origin.x + f.width / 32 && q.y >= f.origin.y && q.y < f.origin.y + f.height / 32 : null;
+        const seen = f ? (q) => inFrame(f, q) : null;
         const a = answer(truth, seen);
         if (a) {
           const lag = Math.max(TICK_MS, Math.round(p.latencyMs + rng.normal(0, p.jitterMs)));
-          pending.push({ tCapture: t, at: t + lag, ...(f ? { cam: { x: a.x - f.origin.x, y: a.y - f.origin.y } } : a) });
+          pending.push({ tCapture: t, at: t + lag, ...(f ? { cam: worldToFrame(f.origin, a) } : a) });
         } else if (f) {
           // The model looked and found nothing: the ball out of view, or a miss (a false
           // "nothing here", the harsh reading of p.miss). The driver may use it (absentVotes).
@@ -207,7 +215,7 @@ export function runPerceptionBench({ profile = 'vlm', seed = 1, seconds = 60, pa
       const f = driver.cameraFrame();
       if (f && p.t > WARMUP_MS) {
         viewTicks++;
-        if (p.truth.x >= f.origin.x && p.truth.x < f.origin.x + f.width / 32 && p.truth.y >= f.origin.y && p.truth.y < f.origin.y + f.height / 32) inView++;
+        if (inFrame(f, p.truth)) inView++;
       }
     }
     slow.tick(world, p.t, p.truth, cfg.live.remoteSigmaM);
@@ -328,8 +336,10 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
     if (rows[0].camera) {
       // Moving camera: how far the pose the robot used was from the truth, and how often the ball was in view.
       const c = (r) => r.camera;
-      console.log(`camera: pose error p50 / p95 / max (cm), ball in view, registered frames`);
-      for (const r of rows) console.log(`  ${String(r.seed).padEnd(4)}${lpad(cm(c(r).poseErrM.p50), 7)}${lpad(cm(c(r).poseErrM.p95), 7)}${lpad(cm(c(r).poseErrM.max), 7)}${lpad((100 * c(r).inView).toFixed(0) + '%', 7)}${lpad(c(r).map ? `${c(r).map.registered}/${c(r).frames}` : '-', 12)}`);
+      const turning = rows.some((r) => c(r).yawErrDeg);
+      console.log(`camera: pose error p50 / p95 / max (cm), ball in view, registered frames${turning ? ', heading error p50 / p95 (deg)' : ''}`);
+      const yaw = (r) => (c(r).yawErrDeg ? `${lpad(c(r).yawErrDeg.p50.toFixed(2), 7)}${lpad(c(r).yawErrDeg.p95.toFixed(2), 7)}` : '');
+      for (const r of rows) console.log(`  ${String(r.seed).padEnd(4)}${lpad(cm(c(r).poseErrM.p50), 7)}${lpad(cm(c(r).poseErrM.p95), 7)}${lpad(cm(c(r).poseErrM.max), 7)}${lpad((100 * c(r).inView).toFixed(0) + '%', 7)}${lpad(c(r).map ? `${c(r).map.registered}/${c(r).frames}` : '-', 12)}${yaw(r)}`);
     }
     const sum = (k) => rows.reduce((a, r) => a + r[k], 0);
     console.log(`${'total'.padEnd(6)}${lpad('', 24)}${lpad(sum('over1s').toFixed(1), 7)}${lpad(sum('good'), 6)}${lpad(sum('out'), 6)}${lpad(sum('lockCount'), 7)}${lpad(sum('lockTotalS').toFixed(1), 8)}`);
