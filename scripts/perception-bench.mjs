@@ -1,0 +1,259 @@
+// Perception bench: the REAL local detector (src/live/localDetector.js, run by the live
+// driver on rendered frames, searching near the estimate, so it is a closed loop) plus a
+// simulated slow sensor injected through world.inject. Sim time only: no wall clock, no
+// GPU, fully deterministic for a given (code, seed). This is the shared yardstick for
+// perception-side fixes to the local detector's decoy lock-ons.
+//
+//   node scripts/perception-bench.mjs [--profile vlm|gdino] [--seeds 1,2,3,4,5] [--seconds 60]
+//                                     [--patch '{json}'] [--json out.json] [--quiet]
+//   node scripts/perception-bench.mjs --replay [--patch '{json}']
+//
+// --profile vlm (default): a VLM-like referee, calibrated on data/recordings/vlm (Qwen2.5-VL-3B):
+//     a capture every 1200 ms, arriving 1180 +- 25 ms later, 4% misses; per answer:
+//     3% on a pale ball, 2% on a dark square (random one of that kind), 12% 15-40 cm off
+//     (uniform, random direction), the rest gaussian 4.2 cm per axis (5 cm median).
+//     Target 0.6 m/s, maxSpeedMps 1.5, maxInFlight irrelevant (no network).
+// --profile gdino: a Grounding DINO-like referee (the regression case, where the GPU is
+//     right): 10 Hz, 240 +- 40 ms, 5% misses, 2% on a pale ball, else 2 cm per axis.
+//     Target at the default speed (2.5 m/s), maxSpeedMps 6 (the contract's default).
+// --replay: the regression check on the 30 Grounding DINO live recordings (open loop:
+//     only estimator-side changes show up here). Prints each file's adaptive / rewind rmse
+//     and the medians; the baseline is adaptive 15.4 cm median.
+// --patch: a config patch over the profile (e.g. '{"live":{"localHint":"own"}}').
+//
+// Metrics (after a 2 s warm-up; local-reading metrics use the readings the estimators
+// were actually handed, i.e. after any perception-side filtering):
+//   adapt / rewind / naive  rmse of the estimate vs truth, cm
+//   >1m        seconds the adaptive estimate was more than 1 m off
+//   good       local readings within 0.3 m of truth (on-ball readings kept: higher is better)
+//   out        local readings more than 1 m off (the lock-on readings: lower is better)
+//   lock       lock-on episodes: runs of >1 m local readings with no reading < 0.5 m off in
+//              between and gaps <= 300 ms; count, total seconds, median and longest (s)
+//   det out    the driver's own count of local hits > 1 m (before anything downstream)
+
+import { readFileSync, writeFileSync, readdirSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { TICK_MS, mergeConfig } from '../src/contracts.js';
+import { createWorld } from '../src/sim/world.js';
+import { createLiveDriver } from '../src/live/driver.js';
+import { sceneLayout } from '../src/live/scene.js';
+import { streamFor } from '../src/sim/rng.js';
+import { replayRecording } from '../src/sim/replay.js';
+
+const WARMUP_MS = 2000;
+const GOOD_M = 0.3;
+const OUT_M = 1;
+const BACK_M = 0.5;
+const EP_GAP_MS = 300;
+
+export const PROFILES = {
+  vlm: {
+    config: { target: { speed: 0.6 }, estimators: { maxSpeedMps: 1.5 } },
+    slow: { periodMs: 1200, latencyMs: 1180, jitterMs: 25, miss: 0.04, pale: 0.03, square: 0.02, off: 0.12, offMinM: 0.15, offMaxM: 0.40, sdM: 0.042 },
+  },
+  gdino: {
+    config: {},
+    slow: { periodMs: 100, latencyMs: 240, jitterMs: 40, miss: 0.05, pale: 0.02, square: 0, off: 0, offMinM: 0, offMaxM: 0, sdM: 0.02 },
+  },
+};
+
+/** A simulated slow sensor: decide each answer at capture time, inject it at arrival. */
+function createSlowSensor(seed, p) {
+  const rng = streamFor(seed, 'perception-bench:slow');
+  const lay = sceneLayout(seed).distractors;
+  const pales = lay.filter((d) => d.kind === 'pale');
+  const squares = lay.filter((d) => d.kind === 'square');
+  const pending = [];
+  let nextCapture = p.periodMs; // first capture one period in
+  const stats = { captured: 0, answered: 0, decoy: 0, off: 0 };
+  function answer(truth) {
+    const u = rng.next();
+    if (u < p.miss) return null;
+    const v = rng.next();
+    if (v < p.pale && pales.length) { stats.decoy++; const d = pales[Math.floor(rng.next() * pales.length)]; return { x: d.x, y: d.y }; }
+    if (v < p.pale + p.square && squares.length) { stats.decoy++; const d = squares[Math.floor(rng.next() * squares.length)]; return { x: d.x, y: d.y }; }
+    if (v < p.pale + p.square + p.off) {
+      stats.off++;
+      const r = p.offMinM + rng.next() * (p.offMaxM - p.offMinM), a = rng.next() * 2 * Math.PI;
+      return { x: truth.x + r * Math.cos(a), y: truth.y + r * Math.sin(a) };
+    }
+    return { x: truth.x + rng.normal(0, p.sdM), y: truth.y + rng.normal(0, p.sdM) };
+  }
+  return {
+    stats,
+    /** Call once per tick after world.step(), with the truth at t. */
+    tick(world, t, truth, sigma) {
+      if (t >= nextCapture) {
+        nextCapture += p.periodMs;
+        stats.captured++;
+        const a = answer(truth);
+        if (a) {
+          const lag = Math.max(TICK_MS, Math.round(p.latencyMs + rng.normal(0, p.jitterMs)));
+          pending.push({ tCapture: t, at: t + lag, ...a });
+        }
+      }
+      // world.inject delivers on the NEXT step, so inject on the tick just before arrival.
+      for (let i = pending.length - 1; i >= 0; i--) {
+        const m = pending[i];
+        if (t + TICK_MS >= m.at) {
+          world.inject({ sensor: 'slow', tCapture: m.tCapture, x: m.x, y: m.y, sigma });
+          stats.answered++;
+          pending.splice(i, 1);
+        }
+      }
+    },
+  };
+}
+
+/** One closed-loop run. Returns the metrics for one seed. */
+export function runPerceptionBench({ profile = 'vlm', seed = 1, seconds = 60, patch = {} } = {}) {
+  const P = PROFILES[profile];
+  if (!P) throw new Error(`unknown profile ${profile}`);
+  const config = mergeConfig(mergeConfig(P.config, {
+    seed, target: { motion: 'wander' },
+    // slow: not simulated by the world (enabled false) and not sent anywhere by the
+    // driver; this bench injects it. fast: the live driver's real local detector.
+    sensors: { fast: { source: 'live' }, slow: { source: 'live', enabled: false } },
+  }), patch ?? {});
+  const world = createWorld(config);
+  const cfg = world.peek().config;
+  let fake = 0;
+  const driver = createLiveDriver({
+    world,
+    fetchImpl: () => Promise.reject(new Error('perception bench: no network')),
+    nowMs: () => fake, // compute time 0: deterministic release times
+  });
+  const slow = createSlowSensor(seed, P.slow);
+  const truthAt = new Map();
+  const fastSeen = []; // [tCapture, err] of local readings handed to the estimators
+  world.tap({
+    onDeliver(m) {
+      if (m.sensor !== 'fast') return;
+      const tr = truthAt.get(m.tCapture);
+      if (tr) fastSeen.push([m.tCapture, Math.hypot(m.x - tr.x, m.y - tr.y)]);
+    },
+  });
+
+  const ids = ['adaptive', 'rewind', 'naive'];
+  const e2 = Object.fromEntries(ids.map((id) => [id, [0, 0]]));
+  let over1 = 0;
+  const total = Math.floor((seconds * 1000) / TICK_MS);
+  const wall0 = performance.now();
+  for (let k = 0; k < total; k++) {
+    world.step();
+    const p = world.peek();
+    truthAt.set(p.t, { x: p.truth.x, y: p.truth.y });
+    driver.tick();
+    slow.tick(world, p.t, p.truth, cfg.live.remoteSigmaM);
+    const s = world.sample();
+    if (s.t <= WARMUP_MS) continue;
+    for (const id of ids) {
+      const e = s.err[id];
+      if (e !== null) { e2[id][0] += e * e; e2[id][1]++; }
+    }
+    if (s.err.adaptive !== null && s.err.adaptive > OUT_M) over1++;
+  }
+  const wallMs = performance.now() - wall0;
+  const st = driver.stats();
+  driver.stop();
+
+  const seen = fastSeen.filter(([t]) => t > WARMUP_MS).sort((a, b) => a[0] - b[0]);
+  const eps = episodes(seen);
+  const rm = (id) => (e2[id][1] ? Math.sqrt(e2[id][0] / e2[id][1]) : NaN);
+  return {
+    seed, profile,
+    adaptive: rm('adaptive'), rewind: rm('rewind'), naive: rm('naive'),
+    over1s: (over1 * TICK_MS) / 1000,
+    good: seen.filter(([, e]) => e <= GOOD_M).length,
+    out: seen.filter(([, e]) => e > OUT_M).length,
+    seenLocal: seen.length,
+    lockCount: eps.length,
+    lockTotalS: eps.reduce((a, b) => a + b, 0),
+    lockMedS: median(eps),
+    lockMaxS: eps.length ? Math.max(...eps) : 0,
+    detOutliers: st.local.outliers, detHits: st.local.hits, detFrames: st.local.frames,
+    slow: { ...slow.stats },
+    wallMs,
+  };
+}
+
+/** Lock-on episodes in seconds, from [tCapture, err] sorted by time. */
+export function episodes(seen) {
+  const out = [];
+  let start = null, lastBad = null;
+  for (const [t, e] of seen) {
+    if (e > OUT_M) {
+      if (start !== null && t - lastBad > EP_GAP_MS) { out.push((lastBad - start + 33) / 1000); start = null; }
+      if (start === null) start = t;
+      lastBad = t;
+    } else if (e < BACK_M && start !== null) {
+      out.push((lastBad - start + 33) / 1000); start = null;
+    }
+  }
+  if (start !== null) out.push((lastBad - start + 33) / 1000);
+  return out;
+}
+
+function median(a) {
+  if (!a.length) return 0;
+  const s = [...a].sort((x, y) => x - y);
+  const m = s.length >> 1;
+  return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2;
+}
+
+/** The 30 Grounding DINO live recordings (open loop). */
+export const GDINO_RECORDINGS = ['', 'alts/', 'localcheck/'].flatMap((dir) => {
+  const base = new URL(`../data/recordings/${dir}`, import.meta.url);
+  return readdirSync(base).filter((f) => f.endsWith('.json')).map((f) => new URL(f, base));
+});
+
+export function runReplayRegression(patch = {}) {
+  return GDINO_RECORDINGS.map((u) => {
+    const rec = JSON.parse(readFileSync(u, 'utf8'));
+    const rows = replayRecording(rec, patch);
+    const by = Object.fromEntries(rows.map((r) => [r.id, r]));
+    return { file: u.pathname.split('/data/recordings/')[1], adaptive: by.adaptive.rmse, rewind: by.rewind.rmse };
+  });
+}
+
+// ------------------------------------------------------------------- CLI
+const cm = (m) => (Number.isFinite(m) ? (m * 100).toFixed(1) : '-');
+const lpad = (s, k) => String(s).padStart(k);
+
+function parseArgs(argv) {
+  const o = { profile: 'vlm', seeds: [1, 2, 3, 4, 5], seconds: 60, patch: {}, json: null, replay: false, quiet: false };
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i], v = argv[i + 1];
+    if (a === '--profile') { o.profile = v; i++; }
+    else if (a === '--seeds') { o.seeds = v.split(',').map(Number); i++; }
+    else if (a === '--seconds') { o.seconds = Number(v); i++; }
+    else if (a === '--patch') { o.patch = JSON.parse(v); i++; }
+    else if (a === '--json') { o.json = v; i++; }
+    else if (a === '--replay') o.replay = true;
+    else if (a === '--quiet') o.quiet = true;
+    else throw new Error(`unknown flag ${a}`);
+  }
+  return o;
+}
+
+if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
+  const o = parseArgs(process.argv.slice(2));
+  if (o.replay) {
+    const rows = runReplayRegression(o.patch);
+    if (!o.quiet) for (const r of rows) console.log(`${r.file.padEnd(40)}${lpad(cm(r.adaptive), 8)}${lpad(cm(r.rewind), 8)}`);
+    console.log(`replay, 30 Grounding DINO recordings: adaptive median ${cm(median(rows.map((r) => r.adaptive)))} cm, rewind median ${cm(median(rows.map((r) => r.rewind)))} cm`);
+    if (o.json) writeFileSync(o.json, JSON.stringify(rows, null, 2));
+  } else {
+    const rows = o.seeds.map((seed) => runPerceptionBench({ profile: o.profile, seed, seconds: o.seconds, patch: o.patch }));
+    console.log(`\nPerception bench: profile ${o.profile}, ${o.seconds} s closed loop, sim time${Object.keys(o.patch).length ? `, patch ${JSON.stringify(o.patch)}` : ''}`);
+    console.log(`${'seed'.padEnd(6)}${lpad('adapt', 8)}${lpad('rewind', 8)}${lpad('naive', 8)}${lpad('>1m s', 7)}${lpad('good', 6)}${lpad('out', 6)}${lpad('lock#', 7)}${lpad('lock s', 8)}${lpad('med', 6)}${lpad('max', 6)}${lpad('det out', 9)}${lpad('wall s', 8)}`);
+    for (const r of rows) {
+      console.log(`${String(r.seed).padEnd(6)}${lpad(cm(r.adaptive), 8)}${lpad(cm(r.rewind), 8)}${lpad(cm(r.naive), 8)}${lpad(r.over1s.toFixed(1), 7)}${lpad(r.good, 6)}${lpad(r.out, 6)}${lpad(r.lockCount, 7)}${lpad(r.lockTotalS.toFixed(1), 8)}${lpad(r.lockMedS.toFixed(1), 6)}${lpad(r.lockMaxS.toFixed(1), 6)}${lpad(r.detOutliers, 9)}${lpad((r.wallMs / 1000).toFixed(1), 8)}`);
+    }
+    const med = (k) => median(rows.map((r) => r[k]));
+    console.log(`${'median'.padEnd(6)}${lpad(cm(med('adaptive')), 8)}${lpad(cm(med('rewind')), 8)}${lpad(cm(med('naive')), 8)}${lpad(med('over1s').toFixed(1), 7)}${lpad(med('good'), 6)}${lpad(med('out'), 6)}${lpad(med('lockCount'), 7)}${lpad(med('lockTotalS').toFixed(1), 8)}`);
+    const sum = (k) => rows.reduce((a, r) => a + r[k], 0);
+    console.log(`${'total'.padEnd(6)}${lpad('', 24)}${lpad(sum('over1s').toFixed(1), 7)}${lpad(sum('good'), 6)}${lpad(sum('out'), 6)}${lpad(sum('lockCount'), 7)}${lpad(sum('lockTotalS').toFixed(1), 8)}`);
+    if (o.json) writeFileSync(o.json, JSON.stringify({ opts: o, rows }, null, 2));
+  }
+}

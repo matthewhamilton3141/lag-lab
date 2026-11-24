@@ -24,8 +24,13 @@ export function downsample2x({ width, height, data }) {
  * @returns {{area:number, cx:number, cy:number, compact:number, x0:number, y0:number, x1:number, y1:number}[]}
  *   cx, cy: centroid in pixel coordinates (pixel centres at +0.5);
  *   compact: area / area of the smallest centred circle holding the blob (disc ~1, square ~0.64).
+ * @param {Float32Array|null} [bg]  optional learned background (same size, see sceneryMap.js).
+ *   With it, a blob pixel more than fgDelta darker than bg is foreground, and each blob also
+ *   gets fgArea (its foreground pixel count) and fgcx, fgcy (the centroid of those pixels;
+ *   NaN when fgArea is 0). Without it, no change.
+ * @param {number} [fgDelta]
  */
-export function findBlobs({ width, height, data }, threshold) {
+export function findBlobs({ width, height, data }, threshold, bg = null, fgDelta = 0) {
   const n = width * height;
   const label = new Int32Array(n); // 0 = unvisited, -1 = background
   const stack = new Int32Array(n);
@@ -34,7 +39,7 @@ export function findBlobs({ width, height, data }, threshold) {
     if (label[start] !== 0) continue;
     if (data[start] >= threshold) { label[start] = -1; continue; }
     const id = blobs.length + 1;
-    let sp = 0, area = 0, sx = 0, sy = 0;
+    let sp = 0, area = 0, sx = 0, sy = 0, fa = 0, fx = 0, fy = 0;
     let x0 = width, y0 = height, x1 = -1, y1 = -1;
     const members = [];
     stack[sp++] = start;
@@ -44,6 +49,7 @@ export function findBlobs({ width, height, data }, threshold) {
       members.push(p);
       const px = p % width, py = (p - px) / width;
       area++; sx += px; sy += py;
+      if (bg && bg[p] - data[p] > fgDelta) { fa++; fx += px; fy += py; }
       if (px < x0) x0 = px; if (px > x1) x1 = px;
       if (py < y0) y0 = py; if (py > y1) y1 = py;
       for (let dy = -1; dy <= 1; dy++) {
@@ -66,7 +72,9 @@ export function findBlobs({ width, height, data }, threshold) {
       if (d2 > r2) r2 = d2;
     }
     const rmax = Math.sqrt(r2) + 0.5;
-    blobs.push({ area, cx: mx + 0.5, cy: my + 0.5, compact: area / (Math.PI * rmax * rmax), x0, y0, x1: x1 + 1, y1: y1 + 1 });
+    const b = { area, cx: mx + 0.5, cy: my + 0.5, compact: area / (Math.PI * rmax * rmax), x0, y0, x1: x1 + 1, y1: y1 + 1 };
+    if (bg) { b.fgArea = fa; b.fgcx = fa ? fx / fa + 0.5 : NaN; b.fgcy = fa ? fy / fa + 0.5 : NaN; }
+    blobs.push(b);
   }
   return blobs;
 }

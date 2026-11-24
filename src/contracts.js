@@ -176,6 +176,9 @@ export const DEFAULTS = {
     // Measurement.alts. The primary still needs minScore; a frame whose best det is below
     // minScore is a miss and sends nothing, alts included.
     altMinScore: 0.10, maxAlts: 5,
+    // sceneryMap (absent = false): the local detector learns a background from its own
+    // frames and ignores dark blobs that never move (src/live/sceneryMap.js; tuning in
+    // live.scenery, defaults in SCENERY_DEFAULTS there).
   },
 };
 

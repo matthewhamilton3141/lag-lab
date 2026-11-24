@@ -19,12 +19,17 @@
 //     is a feedback loop: if the estimator gets fooled, the detector looks in the wrong
 //     place, finds the decoy again, and fools the estimator some more.
 //   'own': near the detector's own last hit. No feedback from the estimator at all.
+//
+// config.live.sceneryMap (default false): the local detector learns a background from
+// its own frames and ignores blobs that are scenery (sceneryMap.js; tuning in
+// config.live.scenery). Only with the default detector (not a detectLocal from a test).
 
 import { TICK_MS } from '../contracts.js';
 import { LIVE_DEFAULTS } from './protocol.js';
 import { createSchedule } from '../sim/sensors.js';
 import { renderFrame as defaultRender } from './scene.js';
 import { detectLocal as defaultDetect } from './localDetector.js';
+import { createSceneryMap, detectWithScenery } from './sceneryMap.js';
 import { encodeGrayPng } from './png.js';
 import { createRemoteClient, pct } from './remoteClient.js';
 
@@ -59,7 +64,7 @@ export function createLiveDriver({
   let epoch = 0;
   let seq = 0;               // request id sent to the server (echoed back)
   let lastT = -1;
-  let schedules, truthHist, held, flying, last, localStats, remoteErr, remoteLag, lastLocalHit, lastInjectError;
+  let schedules, truthHist, held, flying, last, localStats, remoteErr, remoteLag, lastLocalHit, lastInjectError, scenery;
 
   function resetState() {
     epoch++;
@@ -72,6 +77,7 @@ export function createLiveDriver({
     remoteErr = [];
     remoteLag = [];          // world ms from capture to arrival (tArrive - tCapture)
     lastLocalHit = null;
+    scenery = null;          // created on the first frame with live.sceneryMap on
   }
   resetState();
 
@@ -163,7 +169,14 @@ export function createLiveDriver({
       const t0 = nowMs();
       let det = null;
       try {
-        det = detectLocal(frame, { hint, threshold: cfg.live.localThreshold, gateM: cfg.live.localGateM });
+        const opts = { hint, threshold: cfg.live.localThreshold, gateM: cfg.live.localGateM };
+        if (cfg.live.sceneryMap && detectLocal === defaultDetect) {
+          scenery ??= createSceneryMap(cfg.live.scenery ?? {});
+          det = detectWithScenery(frame, scenery, { ...opts, tMs: t });
+        } else {
+          scenery = null; // turned off: a map turned back on later starts fresh, not stale
+          det = detectLocal(frame, opts);
+        }
       } catch (err) {
         lastInjectError = `local: ${err?.message ?? err}`;
       }

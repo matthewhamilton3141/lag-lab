@@ -27,6 +27,7 @@ Seven strategies run side by side on the exact same measurement stream. Each one
 npm start          # http://localhost:5190  (reading at /reading.html)
 npm test           # headless sim tests
 npm run bench      # RMSE table + latency sweep in the terminal
+node scripts/perception-bench.mjs   # real local detector, closed loop, VLM-like referee (--profile gdino, --replay)
 ```
 
 There are no dependencies. Node 20 or newer is enough.
@@ -110,5 +111,45 @@ Note: `split-brain.mjs --remote-only` means the VLM plus a *simulated* local cam
 `estimators.localCheck.isolate: 'persist'` (opt-in) decides who is wrong by persistence instead. A VLM looks at every frame from scratch, so its mistakes rarely repeat; a tracking local detector stays on its decoy. One disagreement mutes nothing. Two in a row, with the two GPU answers consistent with each other, reset the filter onto the GPU and mute the local detector until a check passes (at most `muteMaxMs`). With `mult: 6`, so ordinary VLM noise isn't read as disagreement: VLM + local detector adaptive 74.8 / 74.5 / 12.1 / 103.5 / 1.8 -> 72.8 / 74.6 / 12.0 / 74.7 / 1.9 cm (s1-s5). That's a modest gain. Dropping exactly the local readings more than 30 cm off (an oracle) would give a 48.6 cm median, so most of the loss is the time before the second disagreement. On the 30 Grounding DINO recordings the same rule is slightly worse (median 15.4 -> 16.0 cm, worse on 21), because there the GPU really is right. So it stays off by default: no single fixed rule is right for both sensors.
 
 `isolate: 'auto'` (also opt-in) picks the rule from the GPU's own record. A failed check that the very next check contradicts was a one-off: the local detector was fine just before and just after, so the GPU was wrong. Above 5% one-offs it switches to `persist` with `mult: 6`. Grounding DINO stays at 0-3.7% (all 30 recordings identical to the default rule); the VLM reaches 6.7-16% and switches after 17-44 s. Replayed, it gets most of `persist`'s gain. Live and closed loop (5 runs, `data/recordings/vlm/auto/`) it did not help: the median went 74.5 -> 64.1 cm but s1 got worse (74.8 -> 88.8), and time more than 1 m off was unchanged (about 39 s). The local detector's lock-ons last 3-5 s under either rule. That is about what isolating one costs with this referee: two VLM answers (2.4 s) plus its lag (1.25 s). So the limit is how fast and how often the referee looks, not which rule it uses. A shorter lock-on needs a faster check on the local detector itself, in perception rather than in the estimator.
+
+## The fix was in perception: a learned scenery map
+
+The local detector needed its own quick sanity check, one that doesn't wait for the referee. `scripts/perception-bench.mjs` is the yardstick: the real local detector on rendered frames, in closed loop (it searches near the estimate), with a simulated VLM-like referee calibrated on the live VLM runs. Answers come about 1.2 s late every 1.2 s, the median error is 5 cm, 12% are 15-40 cm off and 5% land on a decoy. It runs in sim time, with no GPU and no wall clock. Its baseline reproduces the live failure: local outliers on seeds 1-5 are 332 / 423 / 8 / 508 / 0, against 337 / 342 / 8 / 456 / 0 live. `--profile gdino` is the regression case, a fast, accurate referee with a 2.5 m/s target. `--replay` reruns the 30 Grounding DINO recordings.
+
+Four approaches were tried, one each, all scored on that bench. All four removed every lock-on (VLM profile, seeds 1-10):
+
+| | Adaptive rmse, median of seeds 1-10 | On-ball local readings | Assumes |
+|---|---|---|---|
+| None | 61 cm | 14,825 | |
+| Motion consistency: only blobs that have moved | 4.3 cm | 17,092 | the ball moves (one that never has is invisible) |
+| Appearance: highlight and round-vs-boxy score | 1.7 cm | 17,380 | the ball has a specular highlight (shape only: 6.3 s >1 m off, seeds 1-10) |
+| Blob tracks: a blob still for 1.5 s is clutter | 4.0 cm | 17,139 | decoys are static |
+| **Scenery map: background subtraction** | **2.6 cm** | **17,380** | a static camera |
+
+`live.sceneryMap: true` (opt-in, `src/live/sceneryMap.js`) is the textbook fix for a static camera. The local detector keeps a per-pixel background learned from its own frames:
+
+- It starts from the first frame. The roundest ball-sized blob is left out, so a ball at rest is still seen.
+- The background brightens fast (0.1 s) and darkens slowly (10 s).
+- It never learns within 0.8 m of the detection or the search hint, so the tracked ball isn't learned however long it stops.
+- A threshold blob needs a few foreground pixels (45 gray levels darker than the background), so a learned square is ignored.
+- A ball merged with a square is placed at the centroid of its foreground pixels.
+
+It costs about 0.08 ms per frame. Results:
+
+| Check | Without | With the scenery map |
+|---|---|---|
+| Live: real VLM, 5 runs recorded on the GPU box (`data/recordings/vlm/scenery/`), adaptive rmse s1-s5 | 74.8 / 74.5 / 12.1 / 103.5 / 1.8 cm | **4.6 / 4.2 / 1.8 / 5.7 / 1.8 cm** |
+| Live: time more than 1 m off, total | 38.9 s | 0.0 s |
+| Live: local readings more than 1 m off | 1143 | 0 |
+| Bench, GDINO profile, adaptive median | 13.5 cm | 8.5 cm |
+| Replay, 30 Grounding DINO recordings, adaptive median | 15.2 cm | 15.2 cm (perception-side, so replay can't change) |
+
+What this means for the latency layer: once the fast sensor no longer fails silently, rewind + adaptive + self-sized history work with a 6x slower, sometimes-wrong referee. The VLM's own answers were as bad as before (on s2 the RMS error was 2 m), and the gate rejected the bad ones.
+
+Limits:
+
+- The camera here is fixed. On a camera that moves with the robot, the background has to be kept in world coordinates and warped in by the robot's pose, which is real work. Without it, the motion and appearance checks are the fallbacks.
+- A new dark object counts as foreground for about 17 s.
+- A ball partly over a square is biased by up to about 0.2 m.
 
 Other clips: `node scripts/make-clip.mjs` renders the before/after clips of the simulated scene (`node scripts/sim-recordings.mjs` first, for the two simulated ones). `docs/prior-art.md` is a sourced brief on what these techniques are called in tracking, robotics and games.
