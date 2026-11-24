@@ -37,7 +37,9 @@ There are no dependencies. Node 20 or newer is enough.
 ```
 src/contracts.js        shared config, estimator list, WorldView shape (the contract)
 src/sim/                deterministic sim: rng, target, sensors, robot, world, bench
-src/sim/estimators/     the seven strategies + a shared constant-velocity Kalman filter
+src/sim/estimators/     the seven strategies (rewind, adaptive, delayed and the Kalman filter
+                        are re-exported from packages/lag-layer)
+packages/lag-layer/     the latency layer as a dependency-free package: estimators, identity
 src/ui/                 canvas playground + error chart
 reading.html            the long-form explainer
 test/                   node:test suites
@@ -248,5 +250,19 @@ The detector on `juggle` stops jumping to the shoes: 1 bad reading instead of 37
 What makes this general: it needs only candidates with a time stamp from the fast side, and answers with a capture time from the slow side. Identity comes from the slow sensor, geometry from the fast one, and the two meet in the past, at the capture time, which is the same move the estimators make with rewind and replay.
 
 Live with the real VLM (5 runs on the GPU box, `data/recordings/vlm/identity/`, scenery map + appearance + identity, `localCheck: null`), adaptive was 4.7 / 4.2 / 1.7 / 5.7 / 1.7 cm, against 4.7 / 4.2 / 1.8 / 5.7 / 1.8 without identity, with 0 local outliers. The live scene has no twin, so this shows no regression with a real VLM's votes, not the gain.
+
+## The latency layer as a package
+
+`packages/lag-layer/` packages the general parts: rewind & replay, adaptive predict, delayed horizon, the gate, authority and speed-limit rules, `localCheck`, `learnSigma`, and identity from late answers. They sit behind one small API, with readings `{ sensor, tCapture, x, y, sigma }` in and the estimate now out:
+
+```js
+import { createLagLayer } from './packages/lag-layer/src/index.js';
+const layer = createLagLayer({ authority: 'vlm', maxSpeedMps: 1.5, localCheck: null, identity: { objectWidthM: 0.2 } });
+layer.candidates('cam', tCapture, blobs, { sigma: 0.03, nowMs }); // fast detector: all candidates
+layer.push({ sensor: 'vlm', tCapture, x, y, sigma: 0.05 }, nowMs); // slow answer, whenever it lands
+layer.estimate(nowMs);
+```
+
+It is not a copy. The sim's estimators and `src/live/identity.js` now re-export the package's modules, so every number in this README comes from the package's code. `test/lag-layer.test.js` drives live and real-footage recordings through the public API and through the sim's estimators, and checks that every tick's estimate and the final stats are identical. The perception-side checks (scenery map, appearance) depend on the sensor, so they stay in `src/live/`. The package's README has a "which options to use" table built from the results above, plus a self-contained example (`node packages/lag-layer/examples/two-sensors.mjs`: a twin and a VLM that is wrong 10% of the time; time >0.5 m off over 10 seeds was 309 s with no checks, 11.5 s with the cross-check and 6.6 s with identity).
 
 Other clips: `node scripts/make-clip.mjs` renders the before/after clips of the simulated scene (`node scripts/sim-recordings.mjs` first, for the two simulated ones). `docs/prior-art.md` is a sourced brief on what these techniques are called in tracking, robotics and games.

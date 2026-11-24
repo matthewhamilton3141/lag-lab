@@ -1,0 +1,39 @@
+{
+  "name": "lag-layer",
+  "version": "0.1.0",
+  "private": true,
+  "description": "A latency layer for robots that use slow or cloud AI perception as late sensors: out-of-order fusion (rewind & replay), adaptive prediction, and target identity from late answers. No dependencies.",
+  "type": "module",
+  "main": "./src/index.js",
+  "types": "./index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "default": "./src/index.js"
+    },
+    "./identity": "./src/identity.js",
+    "./kf": "./src/kf.js"
+  },
+  "files": [
+    "src",
+    "index.d.ts",
+    "README.md",
+    "examples"
+  ],
+  "scripts": {
+    "test": "node --test \"test/*.test.js\"",
+    "example": "node examples/two-sensors.mjs"
+  },
+  "keywords": [
+    "robotics",
+    "latency",
+    "kalman",
+    "out-of-sequence",
+    "sensor-fusion",
+    "tracking",
+    "vlm"
+  ],
+  "engines": {
+    "node": ">=20"
+  }
+}
