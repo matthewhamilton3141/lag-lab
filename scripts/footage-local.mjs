@@ -2,6 +2,7 @@
 //
 //   node scripts/footage-local.mjs <name> [--mode none|plain|scenery|all] [--sigma m]
 //   --sigma: the 1-sigma the filters are told for a fast reading (default live.localSigmaM, 0.30 m)
+//   --patch '{json}': a config patch for the estimators, e.g. '{"estimators":{"learnSigma":{}}}'
 //
 // The sim's local detector looks for dark, ball-sized blobs: it means nothing on a red
 // car or a white ball. Each footage.json therefore names a deliberately dumb fast
@@ -120,9 +121,9 @@ export function createFootageDetector(frames, { threshold, objectAreaPx, objectW
 }
 
 /** One closed-loop run on recording `rec`. Returns per-estimator median error (m) and local stats. */
-export function runFootage(rec, frames, local, mode, { sigmaM = null } = {}) {
+export function runFootage(rec, frames, local, mode, { sigmaM = null, patch = {} } = {}) {
   const fm = rec.meta.footage;
-  const config = replayConfig(rec, {});
+  const config = replayConfig(rec, patch);
   const getConfig = () => config;
   const est = Object.fromEntries(IDS.map((id) => [id, createEstimator(id, getConfig)]));
   const slow = recordingMeasurements(rec).filter((m) => m.sensor === 'slow');
@@ -137,7 +138,8 @@ export function runFootage(rec, frames, local, mode, { sigmaM = null } = {}) {
   const pending = [...slow];
   const unseen = fm.unseen ?? [];
   const errs = Object.fromEntries(IDS.map((id) => [id, []]));
-  const loc = { hits: 0, good: 0, out: 0, errs: [] };
+  const loc = { hits: 0, good: 0, out: 0, errs: [], resid: [] };
+  const fastAt = new Map();
   let fastId = 1e6;
   for (const [t, tx, ty] of rec.truth) {
     if (detect && t % fm.frameMs === 0 && t / fm.frameMs < frames.n) {
@@ -147,6 +149,7 @@ export function runFootage(rec, frames, local, mode, { sigmaM = null } = {}) {
       if (d) {
         const m = { id: ++fastId, sensor: 'fast', tCapture: t, tArrive: t + FAST_LATENCY_MS, x: d.x / fm.pxPerM, y: d.y / fm.pxPerM, sigma: sigmaM ?? config.live.localSigmaM };
         pending.push(m);
+        fastAt.set(t, m);
         loc.hits++;
         const tr = truthAt.get(t);
         const err = tr ? Math.hypot(m.x - tr.x, m.y - tr.y) : NaN;
@@ -158,6 +161,7 @@ export function runFootage(rec, frames, local, mode, { sigmaM = null } = {}) {
     pending.sort((a, b) => a.tArrive - b.tArrive || a.id - b.id);
     while (pending.length && pending[0].tArrive <= t) {
       const m = pending.shift();
+      if (m.sensor === 'slow' && fastAt.has(m.tCapture)) { const f = fastAt.get(m.tCapture); loc.resid.push(Math.hypot(m.x - f.x, m.y - f.y)); }
       for (const id of IDS) est[id].onMeasurement(m, t);
     }
     if (unseen.some(([a, b]) => t >= a && t <= b)) continue;
@@ -180,22 +184,23 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
   const name = args[0];
   const opt = (k, d) => { const i = args.indexOf(k); return i >= 0 ? args[i + 1] : d; };
   const sigmaM = opt('--sigma') != null ? Number(opt('--sigma')) : null;
+  const patch = opt('--patch') ? JSON.parse(opt('--patch')) : {};
   const modes = opt('--mode', 'all') === 'all' ? ['none', 'plain', 'scenery'] : [opt('--mode')];
   const cfg = JSON.parse(readFileSync(new URL(`data/footage/${name}/footage.json`, ROOT), 'utf8'));
   if (!cfg.local) throw new Error(`${name}/footage.json has no "local" block`);
   const frames = loadFrames(name, cfg.local.feature);
   const recs = [1, 2, 3, 4, 5].map((s) => JSON.parse(readFileSync(new URL(`data/recordings/footage/${name}-s${s}.json`, ROOT), 'utf8')));
   const cm = (m) => (m * 100).toFixed(1).padStart(6);
-  console.log(`\n${name}: ${frames.n} frames, fast detector '${cfg.local.feature}' >= ${cfg.local.threshold}, sigma ${sigmaM ?? 'default'}; median error, cm (per run s1-s5, then median of runs)`);
+  console.log(`\n${name}: ${frames.n} frames, fast detector '${cfg.local.feature}' >= ${cfg.local.threshold}, sigma ${sigmaM ?? 'default'}${Object.keys(patch).length ? `, patch ${JSON.stringify(patch)}` : ''}; median error, cm (per run s1-s5, then median of runs)`);
   for (const mode of modes) {
-    const res = recs.map((rec) => runFootage(rec, frames, cfg.local, mode, { sigmaM }));
+    const res = recs.map((rec) => runFootage(rec, frames, cfg.local, mode, { sigmaM, patch }));
     for (const id of IDS) {
       const per = res.map((r) => r.med[id]);
       console.log(`${mode.padEnd(8)} ${id.padEnd(9)} ${per.map(cm).join(' ')}  | ${cm(median(per))}`);
     }
     if (mode !== 'none') {
       const l = res[0].loc;
-      console.log(`${''.padEnd(8)} local readings (run 1): ${l.hits} of ${frames.n} frames, ${l.good} within half an object width, ${l.out} more than 2 widths off; error p50 ${cm(median(l.errs))} cm`);
+      console.log(`${''.padEnd(8)} local readings (run 1): ${l.hits} of ${frames.n} frames, ${l.good} within half an object width, ${l.out} more than 2 widths off; error p50 ${cm(median(l.errs))} cm; vs GPU at the same frame: median ${cm(median(l.resid))} cm -> sigma ~${cm(Math.sqrt(Math.max(0, (median(l.resid) / 1.1774) ** 2 - 0.05 ** 2)))} cm`);
     }
   }
 }

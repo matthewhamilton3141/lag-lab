@@ -199,4 +199,18 @@ What real frames showed:
 
 Caveats: the "truth" is the GPU's own offline track, the clips are 4.6 s and 12.4 s long, and the thresholds were set by looking at these clips.
 
+### Learning the fast sensor's sigma: only for a detector that checks itself
+
+`estimators.learnSigma` (opt-in) learns the fast sensor's 1-sigma from the one yardstick the robot has: at each GPU reading, its distance to the fast reading from the same moment. The median over a window, as a 2D gaussian's, gives the two sensors' noise combined, and the GPU's configured sigma is taken off. Effect on adaptive (`window: 100`):
+
+| | Sigma fixed | Sigma learned |
+|---|---|---|
+| `drift`, clean red detector | 9.8 cm (0.30 m) | **6.2 cm** (it learns about 1 cm) |
+| `juggle`, bright detector that jumps to shoes | 20.9 cm | 22.7 cm (17.9-22.1 over fixed sigmas: noisy) |
+| Sim, both perception checks, VLM / GDINO profiles | 2.6 / 8.2 cm | 2.5 / 9.7 cm |
+| Sim, plain detector with lock-ons, time >1 m off | 64.8 s | **110.5 s** |
+| 30 GDINO recordings (replay, old detector with lock-ons) | 15.2 cm | **20.3 cm** |
+
+It learns how noisy a detector is *when it is right*. A detector that also locks onto decoys is then trusted more while it drags the filter, so learning makes things worse. A tail test (a gaussian's 90th percentile is 1.82x its median; `tailRatio`) can't rescue it, because the referee's own mistakes make heavy tails too. A VLM's bad answers do, and so does the GPU jumping to a parked car on `drift`. With the test on, the `drift` win was gone and the replay was still worse (18.7 cm). So the order matters: first make the fast detector check itself (perception), then learning its sigma is safe and worth up to a third of the error on clean real footage. It stays off by default.
+
 Other clips: `node scripts/make-clip.mjs` renders the before/after clips of the simulated scene (`node scripts/sim-recordings.mjs` first, for the two simulated ones). `docs/prior-art.md` is a sourced brief on what these techniques are called in tracking, robotics and games.

@@ -48,6 +48,9 @@ const RECOVER_VEL_MAX_GAP_MS = 500; // velocity from two authority readings only
  *   checks      { n, oneOff, lastFailed }: how many checks had a verdict, and how many
  *               failures the very next check contradicted (the GPU was the one that was
  *               wrong). isolate 'auto' picks the rule from oneOff / n.
+ * And one for learning the local detector's noise (estimators.learnSigma):
+ *   sig         { locals: recent local readings { t, x, y }, resid: recent local-vs-GPU
+ *               disagreements (meters), sigma: the learned 1-sigma, or null until learned }
  * All times are capture times (when the photo was taken), in ms.
  */
 export function createKF() {
@@ -55,6 +58,7 @@ export function createKF() {
     s: [0, 0, 0, 0], P: zeros(), t: 0, ready: false, authMisses: 0, lastAuth: null, anchor: null,
     locals: [], resid: [], localOk: true, localFailT: null, failLast: null,
     checks: { n: 0, oneOff: 0, lastFailed: false },
+    sig: { locals: [], resid: [], sigma: null },
   };
 }
 
@@ -67,6 +71,7 @@ export function cloneKF(k) {
     locals: k.locals.slice(), resid: k.resid.slice(), localOk: k.localOk, localFailT: k.localFailT,
     failLast: k.failLast ? { ...k.failLast } : null,
     checks: { ...k.checks },
+    sig: { locals: k.sig.locals.slice(), resid: k.sig.resid.slice(), sigma: k.sig.sigma },
   };
 }
 
@@ -247,6 +252,76 @@ const LOCAL_RING = 16;     // raw local readings kept (about 0.5 s at 30 Hz, > t
 const MIN_RESID = 5;       // the learned spread is used once this many checks have passed
 const FLOOR_SIGMAS = 3;    // the tolerance is never tighter than this many GPU sigmas
 const RAYLEIGH_MEDIAN = Math.sqrt(2 * Math.LN2); // median distance of a 2D gaussian, in sigmas
+
+// --- Learning the local detector's noise (estimators.learnSigma) ----------------------
+// A fast detector's 1-sigma is not a constant the integrator can know: the same layer told
+// "0.30 m" smooths away a 3.5 cm sensor on real footage (scripts/footage-local.mjs: rewind
+// 9.5 cm, worse than newest arrival's 6.7; told 0.03 m, 6.0). So learn it from the one
+// yardstick the robot has: at each authority (GPU) reading, the local reading taken at
+// nearly the same moment. Their distance r has median RAYLEIGH_MEDIAN * hypot(sl, sa) for
+// gaussian noise, so sl = sqrt((median r / RAYLEIGH_MEDIAN)^2 - sa^2), with sa the GPU's
+// own (configured) sigma. The median over `window` checks shrugs off a decoy lock-on as
+// long as it is less than half the window. Clamped to [minM, maxM]; used for local
+// readings once minSamples checks exist (before that, the reading's own sigma).
+// Use it only with a fast detector that checks itself (live.sceneryMap / localAppearance):
+// the median learns how noisy the detector is when it is RIGHT, so a detector that also
+// locks onto decoys is then trusted more while it drags (30 GDINO recordings, replay:
+// adaptive median 15.2 -> 20.3 cm; lock-on bench: 64.8 -> 110.5 s more than 1 m off).
+// Clean detector: real footage drift 9.8 -> 6.2 cm (window 100); sim, both checks on,
+// VLM profile 2.6 -> 2.5 cm, GDINO profile 8.2 -> 9.7 cm. Textbook
+// relatives: innovation-based adaptive estimation of R (Mehra 1970), here against a second
+// sensor rather than the filter's own innovations, so a filter that is being dragged
+// can't learn its drag as noise. In the filter state, so rewind re-learns in capture order.
+const SIG_RING = 64; // local readings kept: ~2 s at 30 Hz, more than the slowest referee's lag
+
+/** Linear-interpolated q-quantile of a sorted array (q = 0.5: the median). */
+function quantileOf(sorted, q) {
+  const p = q * (sorted.length - 1), i = Math.floor(p), f = p - i;
+  return i + 1 < sorted.length ? sorted[i] * (1 - f) + sorted[i + 1] * f : sorted[i];
+}
+
+/** estimators.learnSigma with its defaults filled in, or null when off. */
+function learnConfig(est) {
+  const c = est?.learnSigma;
+  if (!c) return null;
+  return { window: c.window ?? 30, minSamples: c.minSamples ?? 8, maxDtMs: c.maxDtMs ?? 50, minM: c.minM ?? 0.01, maxM: c.maxM ?? 2, quantile: c.quantile ?? 0.5, tailRatio: c.tailRatio ?? 0 };
+}
+
+/**
+ * Learn from measurement m (taken at tTaken) and return the reading the filter should
+ * use: a local reading with the learned sigma once there is one, anything else unchanged.
+ */
+function learnSigma(k, m, auth, tTaken, cfg) {
+  const g = k.sig;
+  if (!auth) {
+    g.locals.push({ t: tTaken, x: m.x, y: m.y });
+    if (g.locals.length > SIG_RING) g.locals.shift();
+    return g.sigma != null ? { ...m, sigma: g.sigma } : m;
+  }
+  let best = null;
+  for (const l of g.locals) {
+    const dt = Math.abs(l.t - tTaken);
+    if (dt <= cfg.maxDtMs && (!best || dt < Math.abs(best.t - tTaken))) best = l;
+  }
+  if (!best) return m;
+  g.resid.push(Math.hypot(m.x - best.x, m.y - best.y));
+  if (g.resid.length > cfg.window) g.resid.shift();
+  if (g.resid.length >= cfg.minSamples) {
+    const sr = g.resid.slice().sort((a, b) => a - b);
+    // tailRatio > 0 (off by default): does a gaussian fit? Its 90th percentile distance is
+    // 1.82x its median; a much heavier tail means a two-mode sensor, and then the configured
+    // sigma is kept. Measured, it can't help: the referee's own mistakes (a VLM's bad
+    // answers, the GPU jumping to a parked car) make heavy tails too, so it also throws away
+    // the cases where learning wins.
+    const q50 = quantileOf(sr, 0.5), q90 = quantileOf(sr, 0.9);
+    if (cfg.tailRatio > 0 && q90 > cfg.tailRatio * q50) { g.sigma = null; return m; }
+    // The q-quantile of r, as a 2D gaussian's: r_q = sigma * sqrt(-2 ln(1 - q)).
+    const both = quantileOf(sr, cfg.quantile) / Math.sqrt(-2 * Math.log(1 - cfg.quantile));
+    const sl = Math.sqrt(Math.max(0, both * both - m.sigma * m.sigma));
+    g.sigma = Math.min(cfg.maxM, Math.max(cfg.minM, sl));
+  }
+  return m;
+}
 
 /** estimators.localCheck with its defaults filled in, or null when the check is off. */
 function checkConfig(est, vmax) {
@@ -440,6 +515,8 @@ export function applyGated(k, m, tMs, est) {
   const vmax = speedLimit(est);
   // Remember authority readings by CAPTURE time, for the recovery velocity and the anchor.
   const tTaken = m.tCapture ?? tMs;
+  const learn = learnConfig(est);
+  if (learn) m = learnSigma(k, m, auth, tTaken, learn);
   const cands = candidatesOf(m, est);
   const out = (gated, recovered = false, implausible = false, associated = false) =>
     ({ gated, recovered, implausible, associated });

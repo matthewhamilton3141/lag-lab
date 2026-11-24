@@ -161,6 +161,12 @@ export const DEFAULTS = {
     // default: on 5 closed-loop VLM runs it did not shorten the local detector's lock-ons,
     // which last about as long as two VLM answers plus its lag, whatever the rule.
     localCheck: { mult: 4, window: 20, maxDtMs: 50, freshMs: 350, muteMs: 300, rejoinSigmaM: 0.3 },
+    // learnSigma (opt-in, kf.js): learn the local detector's 1-sigma from its disagreement
+    // with the authority at the same moment (median over `window` checks, the authority's
+    // own sigma taken off), instead of trusting the configured one. null = off (the reading's
+    // own sigma, as before). e.g. { window: 100 }. Only with a fast detector that checks itself:
+    // with one that locks onto decoys it makes things worse (kf.js, learnSigma).
+    learnSigma: null,
   },
 
   chartWindowMs: 10000,   // rolling window for rmse and series
