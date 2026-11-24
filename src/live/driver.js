@@ -543,6 +543,8 @@ export function createLiveDriver({
   return {
     tick,
     slowAbsent,
+    /** For diagnostics: the identity tracker (live.localIdentity), or null. Read-only use. */
+    identity: () => checks?.identity ?? null,
     health: () => client.health(),
     stats,
     lastFrame() {

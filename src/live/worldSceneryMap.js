@@ -36,7 +36,7 @@ export const WORLD_SCENERY_DEFAULTS = {
   bounds: { x0: -6, y0: -4, x1: 26, y1: 16 }, // world area the map covers, meters (frames may see past the walls)
   tolPx: 1,            // background(): min over +-tolPx cells (0 = exact)
   maxDtS: 0.25,        // a cell's learning step is at most this long
-  register: null,      // { radiusPx: 3, step: 2, truncGray: 30, minSamples: 300 } to refine the pose against the map
+  register: null,      // { radiusPx: 3, step: 2, truncGray: 30, minSamples: 300, coarse: 4 } to refine the pose against the map
   refN: 20,            // registration reference: each cell's mean over its first refN sightings, then frozen
 };
 
@@ -140,21 +140,25 @@ export function createWorldSceneryMap(opts = {}) {
     }
     reg.frames++;
     if (pts.length / 3 < (r.minSamples ?? 300)) return;
-    const cost = (du, dv) => {
+    const cost = (du, dv, every = 1) => {
       let s = 0;
-      const t2 = trunc * trunc;
-      for (let k = 0; k < pts.length; k += 3) {
+      const t2 = trunc * trunc, stride = 3 * every;
+      for (let k = 0; k < pts.length; k += stride) {
         const e = d[pts[k]] - sampleRef(ou + du + pts[k + 1], ov + dv + pts[k + 2]);
         const e2 = e * e;
         s += e2 < t2 ? e2 : t2;
       }
       return s;
     };
+    // Whole pixels first, on every `coarse`-th point only: this stage just finds the basin
+    // (most of the evaluations, so most of the time); the fractional stage uses every point.
+    const coarse = r.coarse ?? 4;
     let best = Infinity, bu = 0, bv = 0;
     for (let dv = -R; dv <= R; dv++) for (let du = -R; du <= R; du++) {
-      const c = cost(du, dv);
+      const c = cost(du, dv, coarse);
       if (c < best) { best = c; bu = du; bv = dv; }
     }
+    if (coarse !== 1) best = cost(bu, bv);
     // Sub-pixel: search the cost itself at fractional shifts (bilinear), halving the step,
     // rather than fitting a parabola (a truncated, sampled cost isn't symmetric about its
     // minimum, so a parabola's vertex is biased).
