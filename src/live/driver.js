@@ -57,6 +57,10 @@
 //   target yet and sees more than one candidate track, the robot stays put (world.setHold),
 //   so a start-up guess can't drive the real target out of view before the late answers
 //   have voted. At most maxMs (default 10000) of holding in all.
+//   remoteScale (default 2): the frame sent to the slow model is upscaled this many times
+//   (nearest neighbour; pxPerM scaled to match). Qwen2.5-VL on the 320 x 192 crop: median
+//   error 97.5 cm, 12 of 16 answers >0.5 m off; the same crops at 2x: 1.5 cm, 1 of 16.
+//   1 sends the crop as it is.
 //   search: true | { lostAfter, lostMs, dwellMs, overlap } (opt-in, needs absentVotes): the
 //   target is lost after lostAfter (2) "not in this frame" answers in a row, spanning at least
 //   lostMs (1000), with no answer that found it. The robot then searches instead of chasing
@@ -138,7 +142,7 @@ export function createLiveDriver({
   const CAMERA_DEFAULTS = {
     mode: 'fixed', widthPx: 320, heightPx: 192,
     odometry: { scale: 0, walkM2PerM: 0, jitterM: 0 },
-    register: null, worldMap: true, convertAt: 'capture', holdUntilIdentified: null, search: null,
+    register: null, worldMap: true, convertAt: 'capture', holdUntilIdentified: null, search: null, remoteScale: 2,
   };
   const SEARCH_DEFAULTS = { lostAfter: 2, lostMs: 1000, dwellMs: 4000, overlap: 0.2, arriveM: 0.5 };
   /** live.camera with defaults, or null for the fixed camera. */
@@ -471,7 +475,11 @@ export function createLiveDriver({
       const key = ++seq;
       const before = client.inFlight;
       // png is lazy: a frame dropped for maxInFlight is never encoded.
-      const req = client.send({ id: key, tCapture: t, png: () => encodePng(frame), width: frame.width, pxPerM: frame.pxPerM ?? null });
+      // A moving camera's frame is small; the slow model may localize badly on it, so it can
+      // be sent upscaled (camera.remoteScale), with pixels per meter scaled to match.
+      const sc = cc && cc.remoteScale > 1 ? Math.round(cc.remoteScale) : 1;
+      const req = client.send({ id: key, tCapture: t, png: () => encodePng(sc > 1 ? upscale(frame, sc) : frame),
+        width: frame.width * sc, pxPerM: frame.pxPerM ? frame.pxPerM * sc : null });
       if (client.inFlight > before) flying.set(key, { sensor: 'slow', tCapture: t, x: p.truth.x, y: p.truth.y });
       req.then((r) => {
         flying.delete(key);
@@ -582,4 +590,14 @@ function push(arr, v) {
 function errSummary(arr) {
   if (!arr.length) return { p50: null, rms: null };
   return { p50: pct(arr, 0.5), rms: Math.sqrt(arr.reduce((s, v) => s + v * v, 0) / arr.length) };
+}
+
+/** Nearest-neighbour upscale of a gray frame by an integer factor (pxPerM scaled to match). */
+function upscale(f, k) {
+  const w = f.width * k, h = f.height * k, out = new Uint8Array(w * h);
+  for (let y = 0; y < h; y++) {
+    const row = ((y / k) | 0) * f.width, o = y * w;
+    for (let x = 0; x < w; x++) out[o + x] = f.data[row + ((x / k) | 0)];
+  }
+  return { ...f, width: w, height: h, data: out, pxPerM: (f.pxPerM ?? 32) * k };
 }

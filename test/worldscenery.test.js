@@ -7,6 +7,9 @@ import { createWorldSceneryMap } from '../src/live/worldSceneryMap.js';
 import { detectWithScenery, createSceneryMap } from '../src/live/sceneryMap.js';
 import { downsample2x } from '../src/live/localDetector.js';
 import { runPerceptionBench } from '../scripts/perception-bench.mjs';
+import { mergeConfig } from '../src/contracts.js';
+import { createWorld } from '../src/sim/world.js';
+import { createLiveDriver } from '../src/live/driver.js';
 
 const OFF = { x: 30, y: 30 }; // the ball off the world: scenery only
 
@@ -93,4 +96,41 @@ test('moving camera, fast target that leaves the view: absent answers + search f
   assert.ok(lost.over1s > 7, `no search: ${lost.over1s} s >1 m off`);
   assert.equal(found.camera.search.losses, 1);
   assert.ok(found.over1s < 3 && found.camera.inView > 0.6, JSON.stringify({ over1s: found.over1s, inView: found.camera.inView }));
+});
+
+test('moving camera: the slow model gets the crop upscaled 2x, and its answer lands in the world', async () => {
+  // A mock server that answers "the centre of the image you sent", in that image's pixels.
+  const sizes = [];
+  const fetchImpl = async (url, { body }) => {
+    const png = await body;
+    const dv = new DataView(png.buffer, png.byteOffset, png.byteLength);
+    const w = dv.getUint32(16), h = dv.getUint32(20); // PNG IHDR
+    sizes.push([w, h]);
+    const id = Number(new URL(url).searchParams.get('id'));
+    return { ok: true, json: async () => ({ id, model: 'mock', dets: [{ cx: w / 2, cy: h / 2, w: 10, h: 10, score: 0.9, label: 'ball' }] }) };
+  };
+  const run = async (camera) => {
+    sizes.length = 0;
+    const world = createWorld(mergeConfig({ seed: 2, target: { speed: 0.6, motion: 'wander' } }, {
+      sensors: { fast: { source: 'live' }, slow: { source: 'live' } }, live: { maxInFlight: 1, camera } }));
+    const slow = [], robotAt = new Map();
+    world.tap({ onDeliver(m) { if (m.sensor === 'slow') slow.push({ ...m, robot: robotAt.get(m.tCapture) }); } });
+    const driver = createLiveDriver({ world, fetchImpl, nowMs: () => world.peek().t });
+    for (let k = 0; k < 150; k++) {
+      world.step();
+      const p = world.peek();
+      robotAt.set(p.t, { x: p.robot.x, y: p.robot.y });
+      driver.tick();
+      await new Promise((r) => setImmediate(r));
+    }
+    driver.stop();
+    return slow;
+  };
+  const got = await run({ mode: 'robot' });
+  assert.deepEqual(sizes[0], [640, 384], 'the 320 x 192 crop, sent at 2x');
+  assert.ok(got.length > 3);
+  // The image centre is where the robot was at capture (exact odometry), in world meters.
+  for (const m of got) assert.ok(Math.hypot(m.x - m.robot.x, m.y - m.robot.y) < 0.02, JSON.stringify(m));
+  await run({ mode: 'robot', remoteScale: 1 });
+  assert.deepEqual(sizes[0], [320, 192]);
 });
