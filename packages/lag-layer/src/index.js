@@ -61,7 +61,7 @@ export function createLagLayer(options = {}) {
     if (m.sensor == null) throw new Error('lag-layer: a reading needs a sensor name');
     if (!Number.isFinite(nowMs)) throw new Error('lag-layer: push(m, nowMs) needs the arrival time');
     const r = { ...m, id: nextId++, tArrive: m.tArrive ?? nowMs };
-    if (id && r.sensor === config.estimators.authority) id.vote(r.tCapture, r.x, r.y);
+    if (id && r.sensor === config.estimators.authority) id.vote(r.tCapture, r.x, r.y, r.view);
     est.onMeasurement(r, nowMs);
   }
 

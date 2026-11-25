@@ -35,6 +35,29 @@
 // there is no reading at all. That is what stops a camera that follows a decoy from
 // following it forever once the real target has left the view.
 //
+// views (opt-in, 2): is the slow sensor's "which one" worth anything? A VLM asked for "the
+// black ball" with two in view may pick by POSITION: Qwen2.5-VL-3B picked the right-hand one
+// 75% of the time, so its votes follow whichever ball is on the right, and identity follows
+// them onto the twin. The caller sends every other frame mirrored (and mirrors the answer
+// back), and tags each answer with its view (0 or 1). Each answer and the one before it, if
+// they are from different views and close in time, are a mirror test: a sensor that picks by
+// appearance picks the same track both times, one that picks by position flips. Only tests
+// with another track there count (with one candidate, agreeing is trivial). Identity has an
+// opinion only while both of these hold, with the counts decaying like the votes:
+//   consistency (agree + 1) / (tests + 3) >= minConsistency. Expected: 0.82 for a sensor right
+//     90% of the time, 0.38 for one picking the right-hand ball 75% of the time. Measured
+//     offline on Qwen (robot camera crop at 2x): 0.45 for "the black ball", 0.82 for "the
+//     all-black ball, not the one with a white rim". The prior is sceptical on purpose: a
+//     position-picker agrees with itself by chance often enough that trusting one agreeing
+//     test sent the estimate to the twin, and once it is there, continuity keeps it there.
+//   purity (lead + 1) / (votes + 2) >= minPurity: the share of contested votes that went to
+//     the track already leading. The mirror test misses a sensor whose mistakes come in
+//     streaks (live, Qwen on the fixed camera's whole frame: 50/50 on which ball overall, but
+//     61% consistent with itself). Purity alone misses a position-picker (it is decisive).
+// Otherwise pick() returns null and the caller's usual rule (continuity) decides. A sensor
+// that is decisive, mirror-consistent and wrong passes both: no check without ground truth
+// can catch that (live, Qwen once picked the twin 11 times in a row).
+//
 // This is generic: candidates in meters with a timestamp, answers with a capture time.
 // Nothing about the scene or the renderer.
 
@@ -57,6 +80,13 @@ export const IDENTITY_DEFAULTS = {
   absentWeight: 1,    // absent(): votes against each track inside the answered frame ...
   rejectBelow: -1.5,  // ... and a track at or below this score is not the target (two net
                       //     absent answers: one false "nothing here" must not reject the target)
+  views: 0,           // 2: answers are tagged view 0 / 1 (every other frame mirrored), and
+                      //     identity needs them to agree with each other (0 = off) ...
+  minConsistency: 0.65, // ... this often (between 0.82, right 90% of the time, and 0.38-0.45, by position)
+  pairMs: 3000,       // two answers this close in capture time make a mirror test
+  minPurity: 0.7,     // ... and this share of contested votes must go to the leading track
+  priorAgree: 1,      // consistency = (agree + priorAgree) / (tests + priorAgree + priorDisagree):
+  priorDisagree: 2,   //     sceptical, so trust takes 3 agreeing tests in a row (one agrees by chance often)
 };
 
 /**
@@ -71,12 +101,29 @@ export function createIdentityTracker(opts = {}) {
   let lastT = null;
   let assigned = [];   // this frame: track for each candidate index
   const stats = { frames: 0, tracks: 0, votes: 0, ambiguous: 0, unmatched: 0, switches: 0, mixes: 0, revived: 0, noTarget: 0, waited: 0, absent: 0, against: 0, rejected: 0 };
+  if (o.views > 1) Object.assign(stats, { agree: 0, disagree: 0, lead: 0, off: 0, untrusted: 0 });
 
   const decay = (s, dt) => (dt > 0 ? s * 0.5 ** (dt / o.halfLifeMs) : s);
+  // views: mirror tests (decaying counts) and the last answer, waiting for its pair.
+  const nv = o.views > 1;
+  const mirror = { agree: 0, disagree: 0, lead: 0, off: 0, t: null };
+  let pending = null;
   function age(t) {
     for (const tr of tracks) { tr.score = decay(tr.score, t - tr.scoreT); tr.scoreT = t; }
     for (const l of lost) { l.score = decay(l.score, t - l.scoreT); l.scoreT = t; }
+    if (nv && mirror.t !== null) {
+      mirror.agree = decay(mirror.agree, t - mirror.t);
+      mirror.disagree = decay(mirror.disagree, t - mirror.t);
+      mirror.lead = decay(mirror.lead, t - mirror.t);
+      mirror.off = decay(mirror.off, t - mirror.t);
+    }
+    if (nv) mirror.t = t;
   }
+  /** With views: how often answers in different views picked the same track (with the prior). */
+  const consistency = () => (mirror.agree + o.priorAgree) / (mirror.agree + mirror.disagree + o.priorAgree + o.priorDisagree);
+  /** With views: the share of contested votes that went to the track already leading. */
+  const purity = () => (mirror.lead + 1) / (mirror.lead + mirror.off + 2);
+  const trusted = () => !nv || (consistency() >= o.minConsistency && purity() >= o.minPurity);
   const predict = (tr, t) => {
     const dt = Math.min(t - tr.last, 500) / 1000;
     return { x: tr.x + tr.vx * dt, y: tr.y + tr.vy * dt };
@@ -179,8 +226,9 @@ export function createIdentityTracker(opts = {}) {
    * A late answer: which track was at (x, y) at capture time tc?
    * Lost tracks still vote (their path is kept), so an answer about a moment when the
    * target was visible counts even if it is hidden now.
+   * view: with opts.views, which view (0 or 1) the answer was about; otherwise ignored.
    */
-  function vote(tc, x, y) {
+  function vote(tc, x, y, view = 0) {
     if (lastT === null) return;
     age(lastT);
     const rows = [];
@@ -191,8 +239,33 @@ export function createIdentityTracker(opts = {}) {
     rows.sort((a, b) => a[0] - b[0]);
     if (!rows.length || rows[0][0] > o.voteM) { stats.unmatched++; return; }
     if (rows[1] && rows[1][0] - rows[0][0] < o.voteSepM) { stats.ambiguous++; return; }
+    if (nv && rows.length > 1) {
+      // Purity: did this contested vote go to the track already leading (no lead: a tie, or none yet)?
+      let lead = null, second = -Infinity;
+      for (const tr of [...tracks, ...lost]) {
+        if (!lead || tr.score > lead.score) { if (lead) second = Math.max(second, lead.score); lead = tr; }
+        else second = Math.max(second, tr.score);
+      }
+      if (lead && lead.score > 0 && lead.score - second > 0.01) {
+        const k = lead === rows[0][1] ? 'lead' : 'off';
+        mirror[k] += 1;
+        stats[k]++;
+      }
+    }
     rows[0][1].score += 1;
     stats.votes++;
+    if (nv) pairUp(tc, view, rows[0][1].id, rows.length > 1);
+  }
+
+  /** views: this answer and the previous one, if they make a mirror test, are one (each answer is in two). */
+  function pairUp(tc, view, id, contested) {
+    const a = pending;
+    pending = { tc, view, id, contested };
+    if (!a || a.view === view || Math.abs(tc - a.tc) > o.pairMs) return;
+    if (!a.contested && !contested) return;
+    const same = a.id === id;
+    mirror[same ? 'agree' : 'disagree'] += 1;
+    stats[same ? 'agree' : 'disagree']++;
   }
 
   /**
@@ -221,7 +294,14 @@ export function createIdentityTracker(opts = {}) {
     let best = null;
     for (const tr of tracks) if (!best || tr.score > best.score) best = tr;
     const cur = tracks.find((tr) => tr.id === targetId) ?? null;
-    const curLost = !cur && lost.find((l) => l.id === targetId);
+    let curLost = !cur && lost.find((l) => l.id === targetId);
+    if (best && best.score >= o.minVotes && !trusted()) {
+      // views: the slow sensor isn't consistent between views (it picks by position): its
+      // votes say nothing about which one. No opinion.
+      stats.untrusted++;
+      best = null;
+      curLost = null;
+    }
     if (!best || best.score < o.minVotes) {
       if (curLost && curLost.score >= o.minVotes) { stats.noTarget++; return -1; }
       if (o.waitIfSeveral && assigned.filter(Boolean).length > 1) { stats.waited++; return -1; }
@@ -240,6 +320,7 @@ export function createIdentityTracker(opts = {}) {
 
   function reset() {
     tracks = []; lost = []; targetId = null; lastT = null; assigned = [];
+    mirror.agree = 0; mirror.disagree = 0; mirror.lead = 0; mirror.off = 0; mirror.t = null; pending = null;
   }
 
   return {
@@ -255,6 +336,6 @@ export function createIdentityTracker(opts = {}) {
       return tr ? { id: tr.id, x: tr.x, y: tr.y, score: tr.score } : null;
     },
     tracks: () => tracks.map((tr) => ({ id: tr.id, x: tr.x, y: tr.y, score: tr.score })),
-    stats: () => ({ ...stats, live: tracks.length, target: targetId }),
+    stats: () => ({ ...stats, live: tracks.length, target: targetId, ...(nv ? { consistency: consistency(), purity: purity() } : {}) }),
   };
 }

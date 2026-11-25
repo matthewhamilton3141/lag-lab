@@ -211,7 +211,7 @@ export function createWorld(patch) {
      * reading is still good and one broken candidate shouldn't throw the frame away.
      * No usable alts = the measurement has no `alts` key at all, exactly like a simulated one.
      */
-    inject({ sensor, tCapture, x, y, sigma, alts } = {}) {
+    inject({ sensor, tCapture, x, y, sigma, alts, view } = {}) {
       if (!SENSOR_NAMES.includes(sensor)) throw new Error(`inject: unknown sensor "${sensor}"`);
       if (!Number.isFinite(tCapture)) throw new Error('inject: tCapture must be a number');
       if (tCapture > t) throw new Error(`inject: tCapture ${tCapture} is after world t ${t}`);
@@ -222,6 +222,7 @@ export function createWorld(patch) {
       const m = { id, sensor, tCapture, tArrive: null, x, y, sigma: s };
       const clean = cleanAlts(alts);
       if (clean.length) m.alts = clean;
+      if (Number.isInteger(view)) m.view = view; // which view of the frame (live.remoteMirror)
       injected.push(m);
       return id;
     },

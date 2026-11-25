@@ -135,6 +135,66 @@ test('moving camera: the slow model gets the crop upscaled 2x, and its answer la
   assert.deepEqual(sizes[0], [320, 192]);
 });
 
+/** Decode a PNG from encodeGrayPng (8-bit gray, filter 0, one IDAT) back to its pixels. */
+async function decodeGray(png) {
+  const dv = new DataView(png.buffer, png.byteOffset, png.byteLength);
+  const w = dv.getUint32(16), h = dv.getUint32(20);
+  let off = 8, idat = null;
+  while (off < png.length) {
+    const len = dv.getUint32(off), type = String.fromCharCode(...png.subarray(off + 4, off + 8));
+    if (type === 'IDAT') idat = png.subarray(off + 8, off + 8 + len);
+    off += 12 + len;
+  }
+  const raw = new Uint8Array(await new Response(new Blob([idat]).stream().pipeThrough(new DecompressionStream('deflate'))).arrayBuffer());
+  const data = new Uint8Array(w * h);
+  for (let y = 0; y < h; y++) data.set(raw.subarray(y * (w + 1) + 1, (y + 1) * (w + 1)), y * w);
+  return { width: w, height: h, data };
+}
+
+test('remoteMirror: every other frame goes mirrored, and its answer comes back un-mirrored', async () => {
+  // A mock model that answers "the centre of the dark pixels" of the image it was sent. The
+  // scene is left-right asymmetric, so a frame sent mirrored gets a mirrored answer; mirrored
+  // back, both views must name the same world point.
+  // It answers 1.5 s (sim time) after capture, longer than the slow period, so with
+  // maxInFlight 1 the next due frame is dropped, as live: views must alternate over the
+  // frames actually SENT.
+  let world = null, over = false;
+  const fetchImpl = async (url, { body }) => {
+    const tc = Number(new URL(url).searchParams.get('t'));
+    while (!over && world.peek().t < tc + 1500) await new Promise((r) => setImmediate(r));
+    if (over) throw new Error('run over'); // don't keep the event loop spinning after the run
+    const img = await decodeGray(await body);
+    let sx = 0, sy = 0, n = 0;
+    for (let y = 0; y < img.height; y++) for (let x = 0; x < img.width; x++) {
+      if (img.data[y * img.width + x] < 60) { sx += x + 0.5; sy += y + 0.5; n++; }
+    }
+    const id = Number(new URL(url).searchParams.get('id'));
+    return { ok: true, json: async () => ({ id, model: 'mock', dets: [{ cx: sx / n, cy: sy / n, w: 10, h: 10, score: 0.9, label: 'ball' }] }) };
+  };
+  const run = async (live) => {
+    over = false;
+    world = createWorld(mergeConfig({ seed: 2, target: { speed: 0, motion: 'wander' } }, {
+      sensors: { fast: { source: 'live' }, slow: { source: 'live' } }, live: { maxInFlight: 1, ...live } }));
+    const slow = [];
+    world.tap({ onDeliver(m) { if (m.sensor === 'slow') slow.push(m); } });
+    const driver = createLiveDriver({ world, fetchImpl, nowMs: () => world.peek().t });
+    for (let k = 0; k < 900; k++) { world.step(); driver.tick(); await new Promise((r) => setImmediate(r)); }
+    const dropped = driver.stats().remote.dropped;
+    driver.stop();
+    over = true;
+    await new Promise((r) => setImmediate(r));
+    return Object.assign(slow, { dropped });
+  };
+  const plain = await run({});
+  const mir = await run({ remoteMirror: 'alternate' });
+  assert.ok(plain.length >= 4 && mir.length >= 4, `${plain.length} ${mir.length}`);
+  assert.ok(Math.abs(plain[0].x - 10) > 0.5, `the dark centre is off the mid-line: ${plain[0].x}`);
+  assert.ok(plain.every((m) => m.view === undefined), 'no view tag without remoteMirror');
+  assert.ok(mir.dropped > 0, 'some due frames were dropped');
+  assert.deepEqual(mir.map((m) => m.view), mir.map((m, i) => i & 1), 'views alternate over the answers');
+  for (const m of mir) assert.ok(Math.abs(m.x - plain[0].x) < 0.05 && Math.abs(m.y - plain[0].y) < 0.05, JSON.stringify({ m, plain: plain[0] }));
+});
+
 test('turning camera: a 90 degree frame is the world turned about pixel centres', () => {
   const full = renderFrame({ seed: 3, t: 0, ...OFF, noise: false });
   const cam = renderCameraFrame({ seed: 3, t: 0, ...OFF, noise: false, origin: { x: 10, y: 2, heading: Math.PI / 2 }, widthPx: 40, heightPx: 24 });

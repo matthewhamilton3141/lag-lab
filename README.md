@@ -376,4 +376,76 @@ Live, the local checks were rarely fooled by the ringed twin. Identity was the p
 
 The bench can now play a confused VLM (`--twin-rate 0.45`). There, nothing works, with or without identity: 277 s without it, 359 s with it. When both sensors are confused, no fusion rule can fix it. Two other things the live runs showed. Qwen2.5-VL always returns a box, so "nothing in this frame" (`absentVotes`) never fired live, and neither did the search: they need a model or a prompt that can say "not here".
 
-Other clips: `node scripts/make-clip.mjs` renders the before/after clips of the simulated scene (`node scripts/sim-recordings.mjs` first, for the two simulated ones). `docs/prior-art.md` is a sourced brief on what these techniques are called in tracking, robotics and games.
+## Does the slow sensor know which one? Ask it twice, mirrored
+
+The live twin left a question: identity needs a slow sensor that knows which ball is the target, but the layer can't see that, so how can it know when to trust the votes? Vote purity can't tell reliably right from reliably wrong. A cheap test can, for one common failure. Offline, the same 40 scenes as above, each sent as it is and mirrored left-right (Qwen2.5-VL-3B, thin-ring twin, the robot camera's crop at 2x):
+
+| Query | Answers on target / twin (of 80) | Picked the right-hand ball | Same ball in both views |
+|---|---|---|---|
+| "the black ball" | 48 / 32 | 60 of 80 | 18 of 40 |
+| "the plain black ball" | 44 / 36 | 64 of 80 | 12 of 40 |
+| "the black ball without a white ring" | 56 / 20 | 48 of 76 | 25 of 36 |
+| "the all-black ball, not the one with a white rim" | 63 / 17 | 45 of 80 | 33 of 40 |
+
+Asked for "the black ball", Qwen mostly picks **by position**: the right-hand ball, 75% of the time. That fits the live spread, the twin on 14-88% of answers depending on the seed: it would depend on which side the twin happened to be. A model that picks by appearance picks the same ball when the image is mirrored. One that picks by position picks the other one. Naming the difference in the query mostly removes the bias.
+
+So the layer can measure it, live, at no extra cost (`live.remoteMirror: 'alternate'` and `localIdentity: { views: 2 }`). Every other frame sent to the VLM is mirrored, and its answer mirrored back and tagged with its view. Each answer and the one before it, from opposite views, are a mirror test, counted when a second track was there too. Identity has an opinion only while both of these hold:
+
+- **The answers agree across views**: consistency (agree + 1) / (tests + 3) of at least 0.65. A sensor that is right 90% of the time scores 0.82. One that picks the right-hand ball 75% of the time scores 0.38.
+- **They are decisive**: at least 70% of contested votes go to the track already leading. This catches a model whose mistakes come in streaks. Live, on the fixed camera's whole frame, Qwen was 50/50 on which ball, but 61% consistent with itself.
+
+Otherwise identity stays out of it, and continuity decides as if identity were off. The bench can now play a position-picker (`--twin-bias 0.75`: the right-hand ball of the frame as sent, 75% of the time). Time more than 1 m off, 10 seeds, VLM profile, twin stress:
+
+| Slow sensor | Fixed: no identity | identity | + mirror test | Moving camera: no identity | everything on | + mirror test |
+|---|---|---|---|---|---|---|
+| honest (twin 10% of the time) | 277.2 s | **13.1 s** | 34.3 s | 154.7 s | **10.4 s** | 26.6 s |
+| by position, identical twin | 277.2 s | **197.4 s** | 323.5 s | 170.5 s | 69.8 s | **69.3 s** |
+| by position, thin-ring twin | **74.9 s** | 194.7 s | 121.1 s | 61.1 s | 67.0 s | **41.6 s** |
+
+Live, with the real VLM and the thin-ring twin (5 seeds, adaptive rmse in cm, `data/recordings/vlm/twin/`):
+
+| Live, thin-ring twin | Seeds 1-5 |
+|---|---|
+| fixed camera, no identity | 4.5 / 4.1 / 3.7 / 5.7 / 1.6 |
+| fixed camera, identity | 4.9 / **379** / 1.7 / **1047** / **184** |
+| fixed camera, identity + mirror test | **4.4 / 4.2 / 3.5 / 5.7 / 1.5** |
+| moving camera, everything on | 5.9 / 4.7 / **42.9** / 6.0 / **151** |
+| moving camera, everything on + mirror test | **5.9 / 4.6 / 3.0 / 6.0 / 3.4** |
+| fixed camera, descriptive query, identity | 4.5 / **511** / 1.7 / **504** / 1.5 |
+| fixed camera, descriptive query, identity + mirror test | 4.6 / 4.2 / 3.5 / 5.7 / **107** |
+| moving camera, descriptive query, everything on | **125** / 4.7 / 2.3 / 5.9 / 3.3 |
+| moving camera, descriptive query, everything on + mirror test | 5.8 / 4.6 / 5.3 / 5.9 / 3.2 |
+
+With the plain query, the mirror test turned five failures in ten runs into none. It did that by keeping identity out. Consistency ended at 0.30-0.65 and decisiveness at 0.28-0.61, so identity was held back on 89-96% of frames, and the fixed camera came out the same as with identity off. With this VLM and query, the mirror test makes identity safe, not useful. For identity to help, the slow sensor has to pass. Qwen didn't pass in any live setup, not even the one that looked best offline (the descriptive query on the moving camera's 2x crop: 33 of 40 scenes the same ball in both views). Live it was consistent on 58 of 97 contested tests (60%), and on seed 4 the twin never shared the crop with the target, so there was no test at all. What it costs and what it can't do:
+
+- **A slower start.** With an honest VLM, identity now waits for three agreeing tests (four answers, about 6 s) instead of two votes (about 3.6 s). The 4 of 10 seeds that start on the twin stay there longer: 13.1 -> 34.3 s with the fixed camera. A first agreeing test is not enough. With a 1-in-2 prior instead of 1-in-3, a position-picker that agreed with itself by chance sent the estimate to the twin, and continuity kept it there (209.8 s on the ringed twin).
+- **Decisive, consistent and wrong passes.** On the descriptive query's seed 5, Qwen picked the twin on 11 answers in a row (13 s), so both checks passed and identity followed it. No check without ground truth can catch that. Over the whole run Qwen was 21 / 23. At the fixed camera's 32 px/m the ring is about 2 px wide, and the descriptive query is close to chance there. On the 2x crop it got 79% right.
+- **A sensor that picks by position by chance looks consistent too.** The bench's seed 5 drew the twin on 8 of 12 mirrored answers, where 3 were expected. With an identical twin and a position-picker, nothing works: no fusion rule fixes two confused sensors.
+- **Mirroring must alternate over the frames actually sent.** The first live runs chose the view from the frame counter, and the client drops most due frames (`maxInFlight` 1), so nearly every frame sent had the same view. The bench couldn't show that, because its simulated VLM answers every capture.
+
+**A bigger VLM passes, and there is still nothing to win.** Qwen2.5-VL-7B (fp16, 16.5 GB on the A10), the same 40 scenes offline:
+
+| Query | 3B: on target / twin | 7B: on target / twin | 3B: same ball both views | 7B: same ball both views |
+|---|---|---|---|---|
+| "the black ball" | 48 / 32 | 56 / 19 | 18 of 40 | 26 of 35 |
+| "the all-black ball, not the one with a white rim" | 63 / 17 | 66 / 9 | 33 of 40 | 31 of 36 |
+
+The 7B picks the right-hand ball 60% of the time instead of 75%. Live it is slower: 2.8 s per answer on the fixed camera's whole frame, 1.6-1.9 s on the moving camera's crop (21 and 25-33 answers a minute, against 44 for the 3B). Thin-ring twin, 5 seeds, adaptive rmse in cm (`data/recordings/vlm/twin7b/`):
+
+| Live, 7B | Seeds 1-5 |
+|---|---|
+| fixed camera, no identity | 4.4 / 4.1 / 3.8 / 5.6 / 1.5 |
+| fixed camera, identity | 4.4 / **306** / **705** / 5.6 / 1.6 |
+| fixed camera, identity + mirror test | 4.4 / 4.2 / 3.7 / 5.6 / 1.7 |
+| moving camera, everything on | **126** / 4.7 / 3.5 / 5.9 / 3.1 |
+| moving camera, everything on + mirror test | 5.7 / 4.6 / 2.6 / 5.9 / 3.4 |
+| moving camera, descriptive query, everything on + mirror test | 5.8 / 4.6 / 2.7 / 6.1 / 3.6 |
+| moving camera, descriptive query, no appearance check, no identity | 5.7 / 4.7 / 5.0 / 6.0 / 2.9 |
+| same, identity | 5.7 / 4.6 / 5.1 / 6.1 / 3.2 |
+| same, identity + mirror test | 5.8 / 4.6 / 5.1 / 6.1 / 3.4 |
+
+On the moving camera, the 7B passed the mirror test for the first time. Identity was trusted for more than half the run on 6 of its 15 moving-camera runs (consistency up to 0.87, decisiveness up to 0.93), and nothing went wrong while it was. On the fixed camera's whole frame, where the ring is 2 px, it never passed (consistency 0.41-0.63). Without the mirror test, identity failed on 3 of 15 runs, the moving camera's seed 1 with a VLM that was right on 17 of 20 answers.
+
+But identity had nothing to fix. With it off, the fast side was on the twin for at most 12 of 1,800 frames, even with the appearance check off: the moving camera keeps the ball in the middle of its crop and the twin rarely comes close. This live scene can show identity doing harm and the mirror test stopping it. It can't show identity helping. That needs a twin the fast side follows (the bench's identical twin, or one that crosses the target's path), and a slow sensor that can tell them apart.
+
+Other clips: `node scripts/make-clip.mjs` renders the before/after clips of the simulated scene (`node scripts/sim-recordings.mjs` first, for the two simulated ones). `docs/prior-art.md` is a sourced brief on what these techniques are called in tracking, robotics and games. `docs/prior-art-identity.md` does the same for identity and the mirror test: the check itself is a known idea (LLM-judge position consistency, flip test-time augmentation), Qwen2.5-VL's side bias is documented, and what we found no precedent for is folding the mirror into frames already being sent and using the score to gate a slow sensor's identity votes.

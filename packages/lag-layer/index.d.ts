@@ -13,6 +13,8 @@ export interface Reading {
   sigma: number;
   /** Other candidates from the same frame, best first (used when `associate` is on). */
   alts?: { x: number; y: number; score?: number }[];
+  /** Which view of the frame the answer was about (identity option `views`): 0 as sent, 1 mirrored. */
+  view?: number;
 }
 
 export interface Candidate {
@@ -87,6 +89,17 @@ export interface IdentityOptions {
   waitIfSeveral: boolean;
   absentWeight: number;
   rejectBelow: number;
+  /** 2: answers are tagged view 0 / 1 (every other frame mirrored), and identity has an opinion only while answers in different views pick the same track often enough. 0 = off. */
+  views: number;
+  /** With views: the share of mirror tests that must agree (with the prior below). */
+  minConsistency: number;
+  /** With views: two answers this close in capture time (ms) make a mirror test. */
+  pairMs: number;
+  /** With views: the share of contested votes that must go to the track already leading ((lead + 1) / (votes + 2)). */
+  minPurity: number;
+  /** With views: consistency = (agree + priorAgree) / (tests + priorAgree + priorDisagree). */
+  priorAgree: number;
+  priorDisagree: number;
 }
 
 export interface LayerStats {
@@ -103,7 +116,8 @@ export interface LayerStats {
 export interface IdentityTracker {
   opts: IdentityOptions;
   update(t: number, cands: { x: number; y: number }[]): void;
-  vote(tCapture: number, x: number, y: number): void;
+  /** view: with opts.views, which view (0 .. views-1) the answer was about. */
+  vote(tCapture: number, x: number, y: number, view?: number): void;
   /** Votes against every track that was inside the answered frame at tCapture. */
   absent(tCapture: number, inside: (p: { x: number; y: number }) => boolean): void;
   /** After update(): whether candidate i's track is known not to be the target. */

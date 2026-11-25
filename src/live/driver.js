@@ -38,6 +38,12 @@
 //     target ("not in this frame": a remote reply with no detection at minScore, or
 //     driver.slowAbsent(tCapture) from an injected slow sensor) votes AGAINST every track that
 //     was inside that frame at its capture time; a rejected track is never the reading.
+//   config.live.remoteMirror: 'alternate' (opt-in)  every other frame goes to the slow model
+//     mirrored left-right, its answer is mirrored back, and the answer is tagged with its view
+//     (Measurement.view 0 / 1). With localIdentity { views: 2 }, identity then has an opinion
+//     only when the same track leads in both views. Why: a VLM asked for "the black ball" with
+//     two in view picks by POSITION (Qwen2.5-VL-3B: the right-hand one 75% of the time), so its
+//     votes follow whichever ball is on the right; mirrored, they go to the other one.
 //
 // Moving camera (config.live.camera, absent = the fixed camera that sees the whole world):
 //   { mode: 'robot', widthPx, heightPx, odometry, register, worldMap, convertAt }
@@ -77,7 +83,7 @@
 //   or after dwellMs (4000). Any answer that finds a target ends the search.
 
 import { TICK_MS } from '../contracts.js';
-import { LIVE_DEFAULTS } from './protocol.js';
+import { LIVE_DEFAULTS, FRAME } from './protocol.js';
 import { createSchedule } from '../sim/sensors.js';
 import { renderFrame as defaultRender } from './scene.js';
 import { detectLocal as defaultDetect } from './localDetector.js';
@@ -127,6 +133,7 @@ export function createLiveDriver({
   let schedules, truthHist, held, flying, last, localStats, remoteErr, remoteLag, lastLocalHit, lastInjectError, checks;
   let cam; // moving-camera state (live.camera), null for the fixed camera
   let absentCount = 0; // late answers that found no target (absentVotes)
+  let mirrorSent = 0;  // frames sent to the slow model (live.remoteMirror alternates on it)
 
   function resetState() {
     epoch++;
@@ -240,7 +247,7 @@ export function createLiveDriver({
         checks.identity = id;
         // Late answers vote as they reach the estimators, whoever injected them.
         if (typeof world.tap === 'function') {
-          checks.untap = world.tap({ onDeliver(m) { if (m.sensor === 'slow') { id.vote(m.tCapture, m.x, m.y); slowFound(m); } } });
+          checks.untap = world.tap({ onDeliver(m) { if (m.sensor === 'slow') { id.vote(m.tCapture, m.x, m.y, m.view); slowFound(m); } } });
         }
       }
     }
@@ -530,22 +537,34 @@ export function createLiveDriver({
       // A moving camera's frame is small; the slow model may localize badly on it, so it can
       // be sent upscaled (camera.remoteScale), with pixels per meter scaled to match.
       const sc = cc && cc.remoteScale > 1 ? Math.round(cc.remoteScale) : 1;
-      const req = client.send({ id: key, tCapture: t, png: () => encodePng(sc > 1 ? upscale(frame, sc) : frame),
+      // live.remoteMirror 'alternate': every other frame SENT goes mirrored (the view is
+      // decided when the client encodes it: frames dropped for maxInFlight never are, and
+      // live that is most of them); answers come back in mirrored meters, x -> width - x.
+      let view = 0;
+      const sendFrame = () => {
+        if (cfg.live.remoteMirror === 'alternate') view = mirrorSent++ & 1;
+        const g = sc > 1 ? upscale(frame, sc) : frame;
+        return view ? mirror(g) : g;
+      };
+      const wM = frame.width / (frame.pxPerM ?? FRAME.pxPerM * (frame.width / FRAME.width));
+      const unmirror = (q) => (view ? { ...q, x: wM - q.x } : q);
+      const req = client.send({ id: key, tCapture: t, png: () => encodePng(sendFrame()),
         width: frame.width * sc, pxPerM: frame.pxPerM ? frame.pxPerM * sc : null });
       if (client.inFlight > before) flying.set(key, { sensor: 'slow', tCapture: t, x: p.truth.x, y: p.truth.y });
       req.then((r) => {
         flying.delete(key);
         if (!r || stopped || ep !== epoch) return;
-        if (r.ok && !r.skipped) last.remote = { tCapture: r.tCapture, dets: r.dets.map((d) => ({ ...d })) };
+        if (r.ok && !r.skipped) last.remote = { tCapture: r.tCapture, dets: r.dets.map((d) => unmirror({ ...d })) };
         if (r.ok && !r.skipped && !r.det) slowAbsent(r.tCapture); // looked, found nothing
         if (!r.det) return;
         // A moving camera's answer is in that frame's meters: to the world by its pose.
-        const w = (q) => (cc && cam ? toWorld(r.tCapture, q) : q);
+        const w = (q) => (cc && cam ? toWorld(r.tCapture, unmirror(q)) : unmirror(q));
         const det = w(r.det);
         if (!det) return;
         const truth = truthHist.get(r.tCapture);
         if (truth) push(remoteErr, Math.hypot(det.x - truth.x, det.y - truth.y));
         const m = { sensor: 'slow', tCapture: r.tCapture, x: det.x, y: det.y, sigma: cfg.live.remoteSigmaM };
+        if (cfg.live.remoteMirror === 'alternate') m.view = view;
         if (r.alts?.length) m.alts = r.alts.map((a) => ({ ...w(a), score: a.score })).filter((a) => Number.isFinite(a.x));
         safeInject(ep, m);
       }, () => { flying.delete(key); });
@@ -643,6 +662,16 @@ function push(arr, v) {
 function errSummary(arr) {
   if (!arr.length) return { p50: null, rms: null };
   return { p50: pct(arr, 0.5), rms: Math.sqrt(arr.reduce((s, v) => s + v * v, 0) / arr.length) };
+}
+
+/** A gray frame mirrored left-right. */
+function mirror(f) {
+  const w = f.width, out = new Uint8Array(f.data.length);
+  for (let y = 0; y < f.height; y++) {
+    const o = y * w;
+    for (let x = 0; x < w; x++) out[o + x] = f.data[o + w - 1 - x];
+  }
+  return { ...f, data: out };
 }
 
 /** Nearest-neighbour upscale of a gray frame by an integer factor (pxPerM scaled to match). */

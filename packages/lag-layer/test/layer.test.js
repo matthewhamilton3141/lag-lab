@@ -149,3 +149,54 @@ test('maxCoastMs: with no readings the estimate stops extrapolating', () => {
   feed(a, stream(2000));
   assert.equal(a.estimate(9000).vx, 0, 'adaptive too');
 });
+
+test('identity views: a sensor that picks by position is not trusted; one that picks by appearance is', () => {
+  // Two still balls side by side, the target on the LEFT. Answers alternate between view 0
+  // (as sent) and view 1 (mirrored: left and right swap); each comes back mirrored already.
+  const T = { x: 1, y: 1 }, D = { x: 3, y: 1 };
+  const run = (answerFor, views) => {
+    const layer = createLagLayer({ authority: 'vlm', estimator: 'rewind', identity: { views } });
+    let used = null, k = 0;
+    for (let t = 0; t <= 13100; t += 33) {
+      if (t % 1188 === 0 && t >= 1188) {
+        const view = k++ & 1;
+        layer.push({ sensor: 'vlm', tCapture: t - 1188, ...answerFor(view), sigma: 0.05, view }, t);
+      }
+      used = layer.candidates('cam', t, [D, T], { sigma: 0.03, nowMs: t });
+    }
+    return { used, id: layer.identity() };
+  };
+  // Picks the right-hand ball of the frame it was sent: D as sent, T mirrored.
+  const byPosition = (view) => (view ? T : D);
+  const byLooks = () => T;
+  assert.deepEqual(run(byPosition, 0).used, D, 'without views: 6 answers as sent (D), 5 mirrored (T), and D wins');
+  const pos = run(byPosition, 2).id.stats();
+  assert.equal(pos.agree, 0);
+  assert.equal(pos.disagree, 10, 'every answer picked the other ball from the one before');
+  assert.ok(pos.consistency < 0.2 && pos.untrusted > 0, JSON.stringify(pos));
+  assert.equal(run(byPosition, 2).id.pick(), null, 'no opinion');
+  const looks = run(byLooks, 2);
+  assert.deepEqual(looks.used, T, 'consistent across views: identity decides');
+  assert.equal(looks.id.stats().agree, 10);
+  assert.ok(looks.id.stats().consistency > 0.8);
+});
+
+test('identity views: a streaky sensor (50/50 overall, consistent from one answer to the next) is not trusted', () => {
+  const T = { x: 1, y: 1 }, D = { x: 3, y: 1 };
+  const layer = createLagLayer({ authority: 'vlm', estimator: 'rewind', identity: { views: 2 } });
+  let k = 0, trustedAt = 0;
+  for (let t = 0; t <= 40000; t += 33) {
+    if (t % 1188 === 0 && t >= 1188) {
+      const view = k & 1, pickT = Math.floor(k / 4) % 2 === 0; // runs of 4: T T T T D D D D ...
+      k++;
+      layer.push({ sensor: 'vlm', tCapture: t - 1188, ...(pickT ? T : D), sigma: 0.05, view }, t);
+    }
+    layer.candidates('cam', t, [D, T], { sigma: 0.03, nowMs: t });
+    if (t > 12000 && layer.identity().pick() !== null) trustedAt++;
+  }
+  const st = layer.identity().stats();
+  assert.ok(st.consistency >= 0.65, `mirror-consistent: ${st.consistency}`);
+  assert.ok(st.purity < 0.7, `but not decisive: ${st.purity}`);
+  // The first run of 4 looks like an honest sensor (trusted then, on T); once the runs show, never again.
+  assert.equal(trustedAt, 0, 'not trusted after the first runs');
+});

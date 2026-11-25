@@ -192,6 +192,10 @@ export const DEFAULTS = {
     // localIdentity (absent = false; true or options over IDENTITY_DEFAULTS, with sceneryMap):
     // track every candidate and let each slow answer vote, at its capture time, for which
     // track is the target (src/live/identity.js). For moving decoys that look like the target.
+    // remoteMirror (absent = off; 'alternate'): every other frame sent to the slow model is
+    // mirrored left-right, its answer mirrored back and tagged Measurement.view 1. With
+    // localIdentity { views: 2 }, identity trusts the votes only while the two views agree
+    // (a VLM that picks by position flips when mirrored). See src/live/driver.js.
   },
 };
 
@@ -222,6 +226,8 @@ export const ESTIMATOR_IDS = ESTIMATORS.map((e) => e.id);
  * @property {{x:number, y:number, score:number}[]} [alts]  optional: other candidates from the
  *   same frame, best first, same sigma as the primary (estimators.associate). Simulated sensors
  *   never set it. world.inject passes it through, view().recent and recordings keep it.
+ * @property {number} [view]     optional: 1 if the frame was sent to the slow model mirrored, 0
+ *   if not (live.remoteMirror). world.inject passes it through; recordings don't keep it.
  *
  * @typedef {Object} Estimate
  * @property {number} x
