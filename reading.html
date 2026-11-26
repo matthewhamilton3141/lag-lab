@@ -39,6 +39,13 @@
     <li><a href="#results">Results, computed live</a></li>
     <li><a href="#split">Split brain, for real</a></li>
     <li><a href="#fixes">Three fixes for confident mistakes</a></li>
+    <li><a href="#footage">Real footage, and knowing when not to predict</a></li>
+    <li><a href="#vlm">A second late sensor: a vision-language model</a></li>
+    <li><a href="#perception">The fix was in perception</a></li>
+    <li><a href="#identity">Which ball? Identity from late answers</a></li>
+    <li><a href="#package">The latency layer as a package</a></li>
+    <li><a href="#camera">A moving camera</a></li>
+    <li><a href="#twin">A live twin, and asking twice</a></li>
     <li><a href="#try">Try this</a></li>
     <li><a href="#next">Next steps</a></li>
     <li><a href="#glossary">Glossary</a></li>
@@ -329,6 +336,7 @@ Result: 0.812 m. Truth: 0.800 m. Error: 0.012 m. (1 rewind, 2 measurements repla
   <li><span class="term" data-term="vio">Visual-inertial odometry</span> pipelines like the MSCKF (Mourikis and Roumeliotis, 2007) keep a sliding window of past camera poses so slow camera information can be applied against the right moments, while the fast <span class="term" data-term="imu">IMU</span> keeps the estimate current. Some systems even estimate the camera–IMU time offset online.</li>
 </ul>
 <p>So the technique is known, and a well-built estimator already does it. What Lag Lab adds is the framing and the comparison: the game analogy makes the idea easy to see, the five strategies run on identical data so the differences are measured instead of claimed, and the fast-local / slow-remote split is a realistic setup (splitting perception between a robot and a GPU server) where getting this wrong is easy and expensive. It’s also a common bug in student and hobby code, which is a good reason to understand it from the ground up.</p>
+<p class="aside">A sourced brief on what each piece is called in tracking, robotics and games is in <a href="docs/prior-art.md">docs/prior-art.md</a>. The later identity work, and how new the mirror test is, has its own brief: <a href="docs/prior-art-identity.md">docs/prior-art-identity.md</a> (see section 17).</p>
 
 <h3>Where the analogy breaks</h3>
 <ul>
@@ -903,7 +911,564 @@ node scripts/replay.mjs data/recordings/own-wander-s1.json \
      (the local check off, on a recording where replay is honest)</pre>
 
 <!-- 11 ----------------------------------------------------------------- -->
-<h2 id="try"><span class="n">11</span>Try this</h2>
+<h2 id="footage"><span class="n">11</span>Real footage, and knowing when not to predict</h2>
+
+<p>Sections 9 and 10 used real detectors on a camera image drawn by the sim. This section points the real GPU detector at real video: a toy car driving in arcs, and a juggled soccer ball. The ball is the first motion where rewind &amp; replay clearly loses, and it led to a strategy that learns <em>when not to predict</em>.</p>
+
+<h3>From a video to a recording</h3>
+<p><code>scripts/footage.mjs</code> turns a video of one moving object into a recording, with the real GPU detector as the late camera:</p>
+<pre class="steps">node scripts/footage.mjs all drift        (extract frames, reference track, one real-time run)
+node scripts/make-clip.mjs real-drift     (split-screen clip -&gt; media/real-drift.mp4)</pre>
+<p>Each video has a <code>data/footage/&lt;name&gt;/footage.json</code>: which video, what to ask the detector for (“a dark red car”) and the object’s real size, so pixels can become meters. The video itself isn’t in git; the file links to the source.</p>
+<figure class="fig">
+  <a href="media/real-drift.mp4"><img src="media/real-drift.gif" alt="Split screen on real footage: without the technique the robot’s estimate trails the RC car and jumps to a parked one; with it the estimate stays on the car" style="width:100%;height:auto;display:block"></a>
+  <figcaption>The real GPU detector answering about 240 ms late, at half speed. Left: the newest answer, used as if it were now. Right: rewind &amp; replay. The yellow brackets are where the robot believes the car is. <a href="media/real-drift.mp4">Full-quality video</a>. Footage: Mixkit (free licence).</figcaption>
+</figure>
+<p><strong>There is no measured truth.</strong> Nobody measured where the car really was, so the yardstick is a <span class="term" data-term="referencetrack">reference track</span>: the same detector run offline on every frame, joined into one track and checked by eye (<code>ref-sheet.jpg</code>).</p>
+
+<h3>Smooth arcs versus kicks</h3>
+<p>On <code>drift</code>, an RC car in smooth arcs, rewind &amp; replay has a <span class="term" data-term="median">median</span> error of 8.9 cm, against 38.9 cm for newest arrival. On <code>juggle</code>, a ball kicked every half second, it is <em>worse</em>: 34.1 cm against 18.2 cm.</p>
+<p class="aside">Median of each run’s median error over the 5 live runs, frames the reference never saw left out. <code>test/adaptive.test.js</code> recomputes it.</p>
+<p>The culprit is rewind’s last step, an <span class="term" data-term="extrapolation">extrapolation</span>: it pushes the newest state forward to now at its current velocity. That only helps if the motion is smooth over the delay. A car in an arc keeps going roughly where it was going. A kick can turn the ball around before the answer even arrives, and then the push carries the estimate confidently the wrong way. Newest arrival never pushes, and here standing still is the better guess.</p>
+
+<h3>Adaptive predict</h3>
+<p>The new strategy is rewind &amp; replay’s filter with all its rules (gate, <span class="term" data-term="recovery">recovery</span>, speed limit, runner-ups, local check). Only the last step changes: it pushes forward by a <span class="term" data-term="gain">gain</span> <code>g</code> between 0 and 1 times the velocity. <code>g</code> = 1 is rewind; <code>g</code> = 0 is holding still.</p>
+<p><code>g</code> is learned in hindsight from the <span class="term" data-term="history">history</span> rewind already keeps. For each recent reading: had we predicted across this same delay, from the filter as it was back then, would we have landed closer than by holding still? The <span class="term" data-term="leastsquares">least-squares</span> answer is the gain. Readings the gate rejected, and comparisons across a recovery, are left out. Each comparison is weighted by how sure the filter was, so a filter that has only just started doesn’t count as evidence of unpredictable motion.</p>
+<div class="tablewrap"><table>
+  <thead><tr><th>Data</th><th class="num">Newest arrival</th><th class="num">Rewind &amp; replay</th><th class="num">Adaptive predict</th></tr></thead>
+  <tbody>
+    <tr><td><code>drift</code> footage, median error</td><td class="num">38.9 cm</td><td class="num"><strong>8.9 cm</strong></td><td class="num">9.1 cm</td></tr>
+    <tr><td><code>juggle</code> footage, median error</td><td class="num"><strong>18.2 cm</strong></td><td class="num">34.1 cm</td><td class="num">19.6 cm</td></tr>
+    <tr><td><code>juggle</code> footage, chase RMSE (median run)</td><td class="num"></td><td class="num">47.6 cm</td><td class="num"><strong>32.5 cm</strong></td></tr>
+    <tr><td>30 live ball recordings, <span class="term" data-term="rmse">RMSE</span> (median file)</td><td class="num">44.2 cm</td><td class="num">15.5 cm</td><td class="num"><strong>15.4 cm</strong>, no file worse by &gt; 0.2 cm</td></tr>
+    <tr><td>Sim bench RMSE, wander / loop / zigzag</td><td class="num">48.5 / 49.1 / 48.1 cm</td><td class="num">25.4 / 24.4 / 27.5 cm</td><td class="num"><strong>24.6 / 23.7 / 26.6 cm</strong></td></tr>
+  </tbody>
+</table></div>
+<p>The gain drops to about 0–0.4 on <code>juggle</code> and stays near 1 on smooth motion, so adaptive predict nearly matches the better of the other two everywhere. The costs: on <code>juggle</code> it is still about 1.5 cm behind newest arrival, because the learned gain trails each kick; and on the sim’s <code>loop</code> the robot’s chase is a little worse (47.7 vs 40.8 cm), because the velocity the robot steers by is scaled by the same gain.</p>
+<p><strong>Is it new?</strong> Its textbook relatives are adaptive Kalman filtering and <span class="term" data-term="imm">IMM</span> (switching between motion models). The difference is that the test is tied to the delay the robot actually has right now: not “is the motion smooth?” but “is it smooth <em>over this lag</em>?”</p>
+
+<h3>Delayed horizon: is replay even the right core?</h3>
+<p><span class="term" data-term="px4">PX4</span>, the open-source drone autopilot, avoids replay with a <span class="term" data-term="delayhorizon">delayed horizon</span>. Its filter runs a fixed <code>delayHorizonMs</code> (default 300) behind now, so every reading has arrived before it is fused, in capture order, each exactly once. A prediction then carries it forward to now; a reading older than one already fused is dropped. Given only the readings captured before now minus the horizon, it gives exactly rewind’s estimate (<code>test/delayed.test.js</code>), so the two differ only in timing. On our data it never wins:</p>
+<div class="tablewrap"><table>
+  <thead><tr><th>Horizon</th><th class="num"><code>drift</code> median</th><th class="num"><code>juggle</code> median</th><th class="num">Sim wander RMSE</th><th class="num">Sim zigzag RMSE</th></tr></thead>
+  <tbody>
+    <tr class="best"><td>Rewind &amp; replay</td><td class="num">8.9 cm</td><td class="num">34.1 cm</td><td class="num">25.4 cm</td><td class="num">27.5 cm</td></tr>
+    <tr><td>0 ms (in order, drop the rest)</td><td class="num"></td><td class="num"></td><td class="num">28.3 cm</td><td class="num">29.9 cm</td></tr>
+    <tr><td>100 ms</td><td class="num">8.9 cm</td><td class="num">34.1 cm</td><td class="num">33.1 cm</td><td class="num">36.1 cm</td></tr>
+    <tr><td>200 ms</td><td class="num">11.1 cm</td><td class="num">38.8 cm</td><td class="num">39.3 cm</td><td class="num">46.7 cm</td></tr>
+    <tr><td>300 ms</td><td class="num">15.5 cm</td><td class="num">42.9 cm</td><td class="num">45.4 cm</td><td class="num">57.8 cm</td></tr>
+    <tr><td>400 ms</td><td class="num">17.2 cm</td><td class="num">46.3 cm</td><td class="num">58.3 cm</td><td class="num">75.5 cm</td></tr>
+  </tbody>
+</table></div>
+<p>A short horizon drops the GPU’s late answers; a long one makes the fast local camera’s fresh readings wait. PX4 gets away with it because its carry-forward step integrates the drone’s own <span class="term" data-term="imu">IMU</span> in real time. A target we only see through late cameras has no such sensor. What the horizon saves is compute, and here there is little to save: rewind does 1.0 to 3.2 filter updates per reading and under 0.5 ms of CPU per second of data. Replay gets expensive with a big state (SLAM, many sensors, a 1 kHz IMU), and that is where the delayed horizon earns its place.</p>
+
+<h3>What this shows</h3>
+<p>Prediction is a bet that motion stays smooth over the delay, and real footage shows the bet can lose. Adaptive predict bets only as far as recent history says it pays, and replay stays the right core when there is no fast sensor to carry the estimate forward. The lag here was about a quarter of a second. Section 12 brings in a sensor about five times as late.</p>
+
+<!-- 12 ----------------------------------------------------------------- -->
+<h2 id="vlm"><span class="n">12</span>A second late sensor: a vision-language model</h2>
+
+<p>So far the slow sensor was always Grounding DINO, an <span class="term" data-term="openvocab">open-vocabulary detector</span>. This section swaps in a <span class="term" data-term="vlm">vision-language model</span>, which reads an image and a question and writes its answer as text. It is far later and less reliable. Does the latency layer still work when the referee itself is slow and sometimes wrong?</p>
+
+<h3>The new sensor</h3>
+<p><code>remote/detectors.py</code> can also serve Qwen2.5-VL-3B (<code>MODEL=Qwen/Qwen2.5-VL-3B-Instruct ./run.sh</code>). You ask it to locate the target, and it writes a box as JSON.</p>
+<div class="tablewrap"><table>
+  <thead><tr><th>Remote model</th><th class="num"><span class="term" data-term="latency">Latency</span></th><th class="num">Answers per second</th><th class="num">Median error</th></tr></thead>
+  <tbody>
+    <tr><td>Grounding DINO</td><td class="num">about 0.25 s</td><td class="num">10</td><td class="num">2 cm</td></tr>
+    <tr><td>Qwen2.5-VL-3B</td><td class="num">about 1.2 s</td><td class="num">about 1 (one frame in flight at a time)</td><td class="num">5 cm, some answers more than 1 m off</td></tr>
+  </tbody>
+</table></div>
+<p>The recordings (<code>data/recordings/vlm/</code>) are 10 live runs of 60 s, target at 0.6 m/s, recorded on the GPU box itself so home upload speed plays no part. Two changes were needed. <code>estimators.autoHistory</code> makes rewind keep at least the <span class="term" data-term="p95">95th-percentile</span> lag plus 10 <span class="term" data-term="authority">authority</span> intervals of history; otherwise it drops the VLM’s answers as too old, and adaptive predict has nothing to learn from. It only ever raises <code>historyMs</code>, so the Grounding DINO results are unchanged. And the speed limit has to fit the target, here 1.5 m/s: it is a physical fact that whoever builds the robot supplies.</p>
+
+<h3>Three ways to run it</h3>
+<p>Alone; next to an honest simulated local camera (30 cm noise, no decoys), which is what <code>split-brain.mjs --remote-only</code> means; and next to the real local detector. “VLM alone” is the same runs with the local readings removed.</p>
+<div class="tablewrap"><table>
+  <thead><tr><th>RMSE, median of 5 <span class="term" data-term="seed">seeds</span></th><th class="num">VLM alone</th><th class="num">VLM + honest simulated camera</th><th class="num">VLM + real local detector</th></tr></thead>
+  <tbody>
+    <tr><td>Newest arrival</td><td class="num"><strong>131 cm</strong></td><td class="num">44.7 cm</td><td class="num">75.0 cm</td></tr>
+    <tr><td>Rewind &amp; replay</td><td class="num">215 cm</td><td class="num">26.2 cm</td><td class="num"><strong>74.5 cm</strong></td></tr>
+    <tr><td>Adaptive predict</td><td class="num">147 cm</td><td class="num"><strong>22.2 cm</strong> (best on every seed)</td><td class="num"><strong>74.5 cm</strong></td></tr>
+  </tbody>
+</table></div>
+<ul>
+  <li><strong>VLM alone, nothing beats newest arrival.</strong> At about 1.9 s of average staleness, a 0.6 m/s wandering target is about a meter away, and it isn’t predictable over that span. Adaptive predict gets back most of what rewind loses.</li>
+  <li><strong>With an honest fast camera, the layer works:</strong> adaptive predict wins on every seed.</li>
+  <li><strong>With the real local detector, 3 of 5 runs fail.</strong> It <span class="term" data-term="lockon">locks onto</span> decoys, and a slow, sometimes-wrong VLM can’t referee it. Section 10’s local check assumes the GPU is always right, which was true of Grounding DINO but isn’t of the VLM.</li>
+</ul>
+
+<h3>Who is wrong? Asking twice</h3>
+<p>The opt-in rule <code>estimators.localCheck.isolate: 'persist'</code> decides who is wrong by persistence. A VLM looks at every frame from scratch, so its mistakes rarely repeat; a tracking local detector stays on its decoy. One disagreement mutes nothing. Two in a row, with the two GPU answers consistent with each other, reset the filter onto the GPU and mute the local detector until a check passes (at most <code>muteMaxMs</code>). With <code>mult: 6</code>, so that ordinary VLM noise isn’t read as disagreement:</p>
+<div class="tablewrap"><table>
+  <thead><tr><th>VLM + local detector, adaptive RMSE</th><th class="num">s1</th><th class="num">s2</th><th class="num">s3</th><th class="num">s4</th><th class="num">s5</th></tr></thead>
+  <tbody>
+    <tr><td>Default local check</td><td class="num">74.8 cm</td><td class="num">74.5 cm</td><td class="num">12.1 cm</td><td class="num">103.5 cm</td><td class="num">1.8 cm</td></tr>
+    <tr><td><code>isolate: 'persist'</code></td><td class="num">72.8 cm</td><td class="num">74.6 cm</td><td class="num">12.0 cm</td><td class="num">74.7 cm</td><td class="num">1.9 cm</td></tr>
+  </tbody>
+</table></div>
+<p>A modest gain. An <span class="term" data-term="oracle">oracle</span> dropping exactly the local readings more than 30 cm off would give a 48.6 cm median, so most of the loss is the time before the second disagreement. On the 30 Grounding DINO recordings the same rule is slightly worse (median 15.4 → 16.0 cm, worse on 21), because there the GPU really is right. So it stays off by default: no single fixed rule is right for both sensors.</p>
+<p><strong>Letting the GPU’s record choose.</strong> <code>isolate: 'auto'</code> (also opt-in) counts <em>one-offs</em>: failed checks that the very next check contradicts. The local detector was fine just before and just after, so the GPU was the one that was wrong. Above 5% one-offs it switches to <code>persist</code> with <code>mult: 6</code>. Grounding DINO stays at 0–3.7% (all 30 recordings identical to the default rule); the VLM reaches 6.7–16% and switches after 17–44 s. Replayed, it gets most of <code>persist</code>’s gain. Live and closed loop (5 runs, <code>data/recordings/vlm/auto/</code>) it did not help: the median went 74.5 → 64.1 cm, but s1 got worse (74.8 → 88.8 cm), and the time more than 1 m off was unchanged (about 39 s).</p>
+<div class="note">
+  <p><strong>The limit is the referee, not the rule.</strong> The local detector’s lock-ons last 3–5 s under either rule. That is about what isolating one costs with this referee: two VLM answers (2.4 s) plus its lag (1.25 s). No rule can act faster than the slow sensor looks.</p>
+</div>
+
+<h3>What this shows</h3>
+<p>The latency layer carries over to a sensor five times as late: with an honest fast camera, adaptive predict beats both other strategies on every seed. What doesn’t carry over is the assumption that the slow sensor is always right, and with a referee that looks once a second, deciding <em>who</em> is wrong takes seconds whatever the rule. A shorter lock-on needs a faster check on the local detector itself, one that doesn’t wait for the referee: in perception, not in the estimator. Section 13 builds it.</p>
+
+<!-- 13 ----------------------------------------------------------------- -->
+<h2 id="perception"><span class="n">13</span>The fix was in perception</h2>
+
+<p>Section 12 ended on a limit. With a referee that answers 1.2 s late, a <span class="term" data-term="lockon">lock-on</span> lasts 3–5 s whatever rule the estimator uses, because catching one takes two late answers plus the lag. So this section stops asking the estimator to clean up after the fast detector, and gives the detector a quick sanity check of its own, one that doesn’t wait for the referee.</p>
+
+<h3>A yardstick that needs no GPU</h3>
+<p>The bench is <code>scripts/perception-bench.mjs</code>: the real local detector on rendered frames, <span class="term" data-term="closedloop">closed loop</span> (it searches near the estimate), against a simulated referee that behaves like the live <span class="term" data-term="vlm">VLM</span>. Its answers come about 1.2 s late every 1.2 s, the <span class="term" data-term="median">median</span> error is 5 cm, 12% are 15–40 cm off and 5% land on a decoy. It needs no GPU and no wall clock, and it fails the way the real thing fails: local readings more than 1 m off on <span class="term" data-term="seed">seeds</span> 1–5 were 332 / 423 / 8 / 508 / 0, against 337 / 342 / 8 / 456 / 0 live. <code>--profile gdino</code> is the regression case, a fast, accurate referee with a 2.5 m/s target.</p>
+
+<h3>Four checks, one bench</h3>
+<p>Each approach is a different answer to “how can a detector tell the ball from a dark square, using only its own frames?” All four removed every lock-on (VLM profile, seeds 1–10):</p>
+<div class="tablewrap"><table>
+  <thead><tr><th>Check</th><th class="num">Adaptive RMSE, median of seeds 1–10</th><th class="num">On-ball local readings</th><th>Assumes</th></tr></thead>
+  <tbody>
+    <tr><td>None</td><td class="num">61 cm</td><td class="num">14,825</td><td></td></tr>
+    <tr><td>Motion consistency: only blobs that have moved</td><td class="num">4.3 cm</td><td class="num">17,092</td><td>the ball moves (one that never has is invisible)</td></tr>
+    <tr><td>Appearance: highlight and round-vs-boxy score</td><td class="num">1.7 cm</td><td class="num">17,380</td><td>the ball has a <span class="term" data-term="specular">specular highlight</span> (shape alone: 6.3 s more than 1 m off, seeds 1–10)</td></tr>
+    <tr><td>Blob tracks: a blob still for 1.5 s is clutter</td><td class="num">4.0 cm</td><td class="num">17,139</td><td>decoys are static</td></tr>
+    <tr><td><strong>Scenery map: background subtraction</strong></td><td class="num"><strong>2.6 cm</strong></td><td class="num"><strong>17,380</strong></td><td>a static camera</td></tr>
+  </tbody>
+</table></div>
+<p class="aside">“Adaptive” is adaptive predict from section 11. On-ball readings: local readings within 0.3 m of the real ball (more is better). Bold: the check that was kept.</p>
+<p>Appearance scores best, but it leans on the bright spot of a glossy ball, which a real ball may not have. The <span class="term" data-term="scenerymap">scenery map</span> leans on something more general: the camera doesn’t move, so whatever never changes is background.</p>
+
+<h3>The scenery map</h3>
+<p><code>live.sceneryMap: true</code> (opt-in, <code>src/live/sceneryMap.js</code>) is the textbook fix for a static camera. The detector keeps a per-pixel picture of the background, learned from its own frames, and looks for the ball only among the pixels that differ from it, the <span class="term" data-term="foreground">foreground</span>. The details keep it from learning the ball itself:</p>
+<ul>
+  <li>It starts from the first frame, with the roundest ball-sized blob left out, so a ball at rest is still seen.</li>
+  <li>The background brightens fast (0.1 s) and darkens slowly (10 s), so a dark thing has to stay put a long time to become scenery.</li>
+  <li>It never learns within 0.8 m of the detection or the search hint, so the tracked ball isn’t learned however long it stops.</li>
+  <li>A dark blob counts only if it has a few foreground pixels (45 gray levels darker than the background), so a learned square is ignored.</li>
+  <li>A ball merged with a square is placed at the <span class="term" data-term="centroid">centroid</span> of its foreground pixels.</li>
+</ul>
+<p>It costs about 0.08 ms per frame. Results:</p>
+<div class="tablewrap"><table>
+  <thead><tr><th>Check</th><th class="num">Without</th><th class="num">With the scenery map</th></tr></thead>
+  <tbody>
+    <tr><td>Live: real VLM, 5 runs recorded on the GPU box, adaptive RMSE, seeds 1–5</td><td class="num">74.8 / 74.5 / 12.1 / 103.5 / 1.8 cm</td><td class="num"><strong>4.6 / 4.2 / 1.8 / 5.7 / 1.8 cm</strong></td></tr>
+    <tr><td>Live: time more than 1 m off, total</td><td class="num">38.9 s</td><td class="num">0.0 s</td></tr>
+    <tr><td>Live: local readings more than 1 m off</td><td class="num">1143</td><td class="num">0</td></tr>
+    <tr><td>Bench, GDINO profile, adaptive median</td><td class="num">13.5 cm</td><td class="num">8.5 cm</td></tr>
+    <tr><td>Replay, 30 Grounding DINO recordings, adaptive median</td><td class="num">15.2 cm</td><td class="num">15.2 cm</td></tr>
+  </tbody>
+</table></div>
+<p class="aside">The replay row can’t change: the scenery map works on pixels, and a replay only has the recorded readings. Live runs: <code>data/recordings/vlm/scenery/</code>.</p>
+<div class="note">
+  <p><strong>The estimator didn’t change. Its input did.</strong> Once the fast sensor no longer fails silently, rewind, adaptive predict and section 12’s self-sized history work with a referee that is 6× slower and sometimes wrong. The VLM’s own answers were as bad as before (on seed 2 its RMS error was 2 m), and the <span class="term" data-term="gating">gate</span> rejected the bad ones.</p>
+</div>
+<p class="aside">Limits. The camera is fixed. On a camera that moves with the robot, the background has to be kept in world coordinates and warped in by the robot’s pose, which is real work (section 16); until then the motion and appearance checks are the fallbacks. A new dark object counts as foreground for about 17 s. A ball partly over a square is biased by up to about 0.2 m.</p>
+
+<h3>Harder scenes: which check covers what</h3>
+<p>All four checks solve the plain bench, so it can’t rank them. <code>--stress</code> adds scenes that each break one assumption: <code>nohighlight</code> draws dark balls without their specular spot; <code>movingsquare</code> has a dark square wander at 0.5 m/s; <code>twin</code> adds a second ball, identical to the target, wandering at 0.5 m/s, and the referee answers on it 10% of the time. Time more than 1 m off, total over seeds 1–10 (VLM profile):</p>
+<div class="tablewrap"><table>
+  <thead><tr><th>Stress</th><th class="num">None</th><th class="num">Scenery map</th><th class="num">Appearance</th><th class="num">Blob tracks</th><th class="num">Motion</th><th class="num">Scenery + appearance</th><th class="num">…and <code>localCheck: null</code></th></tr></thead>
+  <tbody>
+    <tr><td>none</td><td class="num">64.8 s</td><td class="num">0.0</td><td class="num">0.0</td><td class="num">0.0</td><td class="num">0.0</td><td class="num">0.0</td><td class="num">0.0</td></tr>
+    <tr><td>nohighlight</td><td class="num">57.3 s</td><td class="num">0.0</td><td class="num">6.2</td><td class="num">0.0</td><td class="num">0.0</td><td class="num">0.0</td><td class="num">0.0</td></tr>
+    <tr><td>movingsquare</td><td class="num">84.4 s</td><td class="num">26.3</td><td class="num">0.0</td><td class="num">177.9</td><td class="num">24.0</td><td class="num">2.6</td><td class="num">0.2</td></tr>
+    <tr><td>movingsquare + nohighlight</td><td class="num">69.0 s</td><td class="num">18.5</td><td class="num"></td><td class="num"></td><td class="num"></td><td class="num">2.6</td><td class="num">0.2</td></tr>
+    <tr><td>twin</td><td class="num">103.2 s</td><td class="num">41.7</td><td class="num">47.3</td><td class="num">274.2</td><td class="num">15.5</td><td class="num">45.6</td><td class="num"></td></tr>
+  </tbody>
+</table></div>
+<p class="aside">Blank: not measured. <code>localCheck: null</code> turns off section 10’s cross-check.</p>
+<p>The scenery map and appearance cover each other: the map handles static decoys of any look, appearance handles moving decoys that don’t look like the ball. With both on (<code>live.sceneryMap</code>, <code>live.localAppearance</code>), the map finds what moves and appearance decides whether it is the ball; on the plain bench this scores exactly like the map alone. Blob tracks follows a moving decoy and does worse than nothing, so it was not merged.</p>
+<p>The remaining 2.6 s were not the detector, which had zero bad readings there. On seed 8 the very first VLM answer, 1.2 s in, lands on a square 8 m away. The default <span class="term" data-term="faultdetect">cross-check</span> believes the GPU, mutes the correct local detector and coasts for 2.4 s until the next answer. (Section 12’s <code>isolate</code> rules are worse still.) With the cross-check off it drops to 0.2 s, and the GDINO profile improves too (0.8 → 0.0 s).</p>
+<div class="note">
+  <p><strong>Once the fast detector checks itself, the cross-check mostly hurts.</strong> It was built for a fast sensor that lies, and now the referee is the one that lies. It stays on by default anyway, because the 30 replay recordings carry the old detector’s lock-ons and need it.</p>
+</div>
+<p class="aside">Live with the real VLM (5 runs, both checks, cross-check off, <code>data/recordings/vlm/scenery-appearance/</code>), adaptive scored 4.7 / 4.2 / 1.8 / 5.7 / 1.8 cm, the same as the scenery map alone, with 0 s more than 1 m off; with the cross-check back on, in replay, nothing changes by more than 0.1 cm. The live scene has no moving decoys and the VLM’s early answers weren’t far-off decoys, so this shows no regression, not the gain.</p>
+<p>Still open: the twin, which fools every per-frame check (motion consistency does best, 15.5 s, a hint for section 14); a moving camera (section 16); and an object that is still when the map starts, which is learned as scenery and not judged for its first ~0.8 s of moving.</p>
+
+<h3>A fast detector on real footage</h3>
+<p>Do real scenes fool a dumb detector the way the sim does? <code>scripts/footage-local.mjs &lt;name&gt;</code> adds one to section 11’s footage runs, closed loop, with the real Grounding DINO answers and delays as recorded: red pixels for <code>drift</code>, bright pixels for <code>juggle</code>. Median of 5 runs’ median error:</p>
+<div class="tablewrap"><table>
+  <thead><tr><th></th><th class="num"><code>drift</code> adaptive</th><th class="num"><code>drift</code> rewind</th><th class="num"><code>drift</code> newest</th><th class="num"><code>juggle</code> adaptive</th><th class="num"><code>juggle</code> newest</th></tr></thead>
+  <tbody>
+    <tr><td>GPU alone (as recorded)</td><td class="num">9.1 cm</td><td class="num">8.9</td><td class="num">38.9</td><td class="num">19.6</td><td class="num">18.2</td></tr>
+    <tr><td>+ fast detector, told σ 0.30 m (the sim default)</td><td class="num">9.8</td><td class="num">9.5</td><td class="num">6.7</td><td class="num">20.9</td><td class="num">18.1</td></tr>
+    <tr><td>+ fast detector, with the scenery map</td><td class="num">10.5</td><td class="num">9.9</td><td class="num">6.8</td><td class="num">20.8</td><td class="num">17.3</td></tr>
+    <tr><td>+ fast detector, σ matched to its real error</td><td class="num">7.2 (0.03 m)</td><td class="num"><strong>6.0</strong></td><td class="num">6.8</td><td class="num">17.9 (0.1 m)</td><td class="num">16.0</td></tr>
+  </tbody>
+</table></div>
+<ul>
+  <li><strong>The scenery map has nothing to do on <code>drift</code>.</strong> The red detector never locks onto a parked car: 105 of 115 frames are within half a car width, 0 are off by more than 2 widths, and the median error is 3.5 cm.</li>
+  <li><strong>The fast sensor’s <span class="term" data-term="sigma">sigma</span> decides who wins.</strong> Told 30 cm, the filters smooth a 3.5 cm sensor and lose to newest arrival. Told the truth, rewind wins. So sigma can’t be a hand-set constant; the layer has to learn it per sensor.</li>
+  <li><strong>On <code>juggle</code> the decoys move:</strong> the player’s white shoes, plus floodlight flares that change the whole image (39 of 304 readings are more than 2 ball widths off). The scenery map can’t help with moving decoys, as the stress test predicted.</li>
+</ul>
+<p class="aside">Caveats: the “truth” is the GPU’s own offline <span class="term" data-term="referencetrack">reference track</span>, the clips are 4.6 s and 12.4 s long, and the detector thresholds were set by looking at these clips.</p>
+
+<h3>Learning the fast sensor’s sigma</h3>
+<p>The robot has no ground truth, but it has one yardstick: the slow sensor. <code>estimators.learnSigma</code> (opt-in) takes, at each GPU reading, its distance to the fast reading from the same moment. The median of those distances over a window, read as a 2D <span class="term" data-term="gaussian">gaussian</span>’s, gives the two sensors’ noise combined; take off the GPU’s configured sigma and the rest is the fast sensor’s. Effect on adaptive (<code>window: 100</code>):</p>
+<div class="tablewrap"><table>
+  <thead><tr><th></th><th class="num">Sigma fixed</th><th class="num">Sigma learned</th></tr></thead>
+  <tbody>
+    <tr><td><code>drift</code>, clean red detector</td><td class="num">9.8 cm (0.30 m)</td><td class="num"><strong>6.2 cm</strong> (it learns about 1 cm)</td></tr>
+    <tr><td><code>juggle</code>, bright detector that jumps to shoes</td><td class="num">20.9 cm</td><td class="num">22.7 cm (17.9–22.1 over fixed sigmas: noisy)</td></tr>
+    <tr><td>Sim, both perception checks, VLM / GDINO profiles</td><td class="num">2.6 / 8.2 cm</td><td class="num">2.5 / 9.7 cm</td></tr>
+    <tr><td>Sim, plain detector with lock-ons, time more than 1 m off</td><td class="num">64.8 s</td><td class="num"><strong>110.5 s</strong></td></tr>
+    <tr><td>30 GDINO recordings (replay, old detector with lock-ons)</td><td class="num">15.2 cm</td><td class="num"><strong>20.3 cm</strong></td></tr>
+  </tbody>
+</table></div>
+<p>The bottom two rows got worse. The yardstick measures how noisy a detector is <em>when it is right</em>, so a detector that also locks onto decoys is trusted more exactly while it drags the filter away. A test for heavy tails (<code>tailRatio</code>) can’t catch this, because the referee’s own mistakes make heavy tails too; with it on, the <code>drift</code> win was gone and the replay was still worse (18.7 cm). It stays off by default.</p>
+
+<h3>What this shows</h3>
+<p>The order matters. First make the fast detector check itself; then learning its sigma is safe, and worth up to a third of the error on clean real footage. The other way round, trusting the fast sensor more only amplifies its mistakes. And once the fast side is honest, the slow referee’s job shrinks: it no longer has to say <em>where</em> the target is, only, now and then, <em>which</em> one. That is what the twin needs, in section 14.</p>
+
+<!-- 14 ----------------------------------------------------------------- -->
+<h2 id="identity"><span class="n">14</span>Which ball? Identity from late answers</h2>
+
+<p>The <span class="term" data-term="twin">twin</span> beats every check in section 13, because in any single frame it <em>is</em> the ball. What tells them apart is history, and the slow sensor has it: it is late, but usually right about <em>which</em> object is the target. The fast detector is on time but has no idea which of two balls it wants. So split the work: the slow sensor says <em>which</em>, the fast one says <em>where</em>.</p>
+
+<h3>How it works</h3>
+<p><code>live.localIdentity</code> (opt-in, with <code>live.sceneryMap</code>; <code>src/live/identity.js</code>):</p>
+<ul>
+  <li><strong>Tracks.</strong> The fast side keeps a <span class="term" data-term="track">track</span> of every candidate the perception checks pass, using nearest-neighbour <span class="term" data-term="association">association</span> and a constant-velocity prediction, and remembers each track’s path for 5 s.</li>
+  <li><strong>Votes, at capture time.</strong> When a GPU answer arrives, it is matched to where each track <em>was</em> at the answer’s capture <span class="term" data-term="timestamp">timestamp</span>, not where it is now. The nearest track within 0.6 m gets a vote, unless the runner-up was nearly as close. A 1.2 s-old answer about the target matches the target’s old position, even if the twin is standing there now.</li>
+  <li><strong>The most-voted track is the reading</strong>, wherever it is. The estimate no longer chooses (the search hint is used only until there are two votes), so a fooled estimate can’t steer the detector onto the decoy. Votes fade with a 30 s <span class="term" data-term="halflife">half-life</span>, so one wrong answer can’t flip it, and an early wrong identity gets outvoted.</li>
+  <li><strong>Encounters.</strong> When two tracks touch (within one ball width), the tracker can’t be sure it kept them apart, so their votes are averaged until the next answers settle it. A hidden target gives no reading rather than the other blob.</li>
+</ul>
+
+<h3>Results on the bench</h3>
+<p>Time more than 1 m off, seeds 1–10, with the scenery map and appearance on:</p>
+<div class="tablewrap"><table>
+  <thead><tr><th></th><th class="num">Cross-check on</th><th class="num"><code>localCheck: null</code></th></tr></thead>
+  <tbody>
+    <tr><td>twin, before</td><td class="num">45.6 s</td><td class="num">277.2 s (5 seeds follow the twin for the whole run)</td></tr>
+    <tr class="best"><td>twin, + identity</td><td class="num"><strong>14.6 s</strong></td><td class="num"><strong>13.1 s</strong></td></tr>
+    <tr><td>none / nohighlight / movingsquare, GDINO profile</td><td class="num">unchanged</td><td class="num">unchanged</td></tr>
+  </tbody>
+</table></div>
+<p>All of the remaining 13.1 s is start-up. Before the first two answers arrive (about 2.4 s), nothing can tell the balls apart. On 4 of the 10 seeds the start-up guess is the twin, and the votes move it to the target by 3.6–7.2 s. Not guessing at all (<code>waitIfSeveral</code>) was worse, 19.5 s, because the estimator then has nothing until the votes come.</p>
+
+<h3>On real footage</h3>
+<p>The same tracker, with distances scaled to the object’s width:</p>
+<div class="tablewrap"><table>
+  <thead><tr><th></th><th class="num">Fast readings</th><th class="num">Off by &gt;2 widths</th><th class="num">Error p50</th><th class="num">Adaptive</th><th class="num">Adaptive, sigma learned</th></tr></thead>
+  <tbody>
+    <tr><td><code>juggle</code>, bright detector</td><td class="num">307 of 310</td><td class="num">37</td><td class="num">15.6 cm</td><td class="num">20.9 cm</td><td class="num">22.7 cm</td></tr>
+    <tr><td><code>juggle</code>, + identity</td><td class="num">178 of 310</td><td class="num"><strong>1</strong></td><td class="num"><strong>6.2 cm</strong></td><td class="num">18.8 cm</td><td class="num"><strong>17.6 cm</strong></td></tr>
+    <tr><td><code>drift</code>, red detector</td><td class="num">105 of 115</td><td class="num">0</td><td class="num">3.5 cm</td><td class="num">9.8 cm</td><td class="num">6.2 cm</td></tr>
+    <tr><td><code>drift</code>, + identity</td><td class="num">111 of 115</td><td class="num">0</td><td class="num">3.5 cm</td><td class="num">10.7 cm</td><td class="num">5.9 cm</td></tr>
+  </tbody>
+</table></div>
+<ul>
+  <li><strong>On <code>juggle</code> the detector stops jumping to the shoes:</strong> 1 bad reading instead of 37. It reports less often, because whenever the ball’s track is lost it says nothing.</li>
+  <li><strong>It confirms section 13’s sigma lesson.</strong> Once the detector checks itself, learning its sigma helps on <code>juggle</code> too (18.8 → 17.6 cm) instead of hurting.</li>
+  <li><strong>Newest arrival is still best on <code>juggle</code></strong> (16.4 cm), because a juggled ball isn’t predictable over the GPU’s delay. On <code>drift</code>, which has no moving decoys, identity changes nothing that matters.</li>
+</ul>
+<p class="aside">Live with the real VLM (5 runs on the GPU box, <code>data/recordings/vlm/identity/</code>, scenery map + appearance + identity, cross-check off), adaptive scored 4.7 / 4.2 / 1.7 / 5.7 / 1.7 cm, against 4.7 / 4.2 / 1.8 / 5.7 / 1.8 without identity, with 0 local outliers. The live scene has no twin, so this shows no regression with a real VLM’s votes, not the gain. Section 17 puts a twin in the live scene.</p>
+
+<h3>What this shows</h3>
+<p>It needs very little: time-stamped candidates from the fast side, and answers with a capture time from the slow side. Identity comes from the slow sensor, geometry from the fast one, and the two meet in the past, at the capture time: the same move rewind &amp; replay makes (section 5), applied to <em>which</em> instead of <em>where</em>. Asking so little of either sensor, it can ship as part of a reusable layer, which is section 15.</p>
+
+<!-- 15 ----------------------------------------------------------------- -->
+<h2 id="package"><span class="n">15</span>The latency layer as a package</h2>
+
+<p>By now the useful part of Lag Lab is not the playground. It is a handful of rules that sit between late sensors and a robot’s controller: rewind &amp; replay (section 5), adaptive predict and the delayed horizon (section 11), the gate, the <span class="term" data-term="authority">authority</span> and the speed limit (sections 9 and 10), the local check (section 10), learning the fast sensor’s σ (section 13) and identity from late answers (section 14). None of them cares that the target is a simulated ball. So they were pulled out into one folder, <code>packages/lag-layer/</code>, behind one small <span class="term" data-term="api">API</span>, for any robot that uses a slow or cloud AI model (a vision-language model, a GPU detector across a network) as a late sensor next to a fast local detector.</p>
+
+<h3>What goes in, what comes out</h3>
+<p>The whole contract is the game trick from section 2. Every reading carries the moment it describes, its capture <span class="term" data-term="timestamp">timestamp</span>, on the robot’s own clock. Readings can arrive in any order and seconds late. You ask the layer where the target is <em>now</em>:</p>
+<pre class="steps">import { createLagLayer } from 'lag-layer';
+
+const layer = createLagLayer({ authority: 'vlm', maxSpeedMps: 1.5 });
+
+// whenever any answer reaches you (nowMs = your clock at arrival):
+layer.push({ sensor: 'vlm', tCapture: 41200, x: 2.31, y: 0.84, sigma: 0.05 }, nowMs);
+layer.push({ sensor: 'cam', tCapture: 42370, x: 2.40, y: 0.80, sigma: 0.03 }, nowMs);
+
+// every control tick:
+const e = layer.estimate(nowMs); // { x, y, vx, vy, sigma } or null</pre>
+<p>That is a reading in (<code>{ sensor, tCapture, x, y, sigma }</code>) and an <span class="term" data-term="estimate">estimate</span> out. With identity on, the fast detector calls <code>candidates()</code> instead of <code>push()</code> and hands over <em>every</em> blob it found, best first. The layer picks one, pushes it, and returns it so the detector knows where to search next. The slow answers still go through <code>push()</code>, where they vote and update the filter:</p>
+<pre class="steps">const layer = createLagLayer({ authority: 'vlm', maxSpeedMps: 1.5,
+                               localCheck: null, identity: { objectWidthM: 0.2 } });
+
+const used = layer.candidates('cam', tCapture, blobs, { sigma: 0.03, nowMs }); // each fast frame
+layer.push({ sensor: 'vlm', tCapture, x, y, sigma: 0.05 }, nowMs);             // each slow answer</pre>
+<p>It has no dependencies. It is plain JavaScript that runs in Node or any browser, and an unknown option throws instead of being silently ignored. It also says plainly what it is not: a general <span class="term" data-term="fusion">sensor fusion</span> stack for <span class="term" data-term="odometry">odometry</span>, IMU and GPS. Tools like robot_localization or PX4’s filter already do that. The layer does one job: a target seen by sensors that answer late.</p>
+
+<h3>Not a copy</h3>
+<p>A package that was copied out of a project drifts away from it, and then the project’s numbers say nothing about the package. So it went the other way. The sim’s estimators and the live identity tracker now <em>import</em> the package’s code, so every number in the project’s README comes from it. A test, <code>test/lag-layer.test.js</code>, drives live and real-footage recordings through both doors (the package’s public API and the sim’s estimators) and checks that every <span class="term" data-term="tick">tick</span>’s estimate and the final stats are identical. Only the perception-side checks, the scenery map and the appearance test from section 13, stay outside, in <code>src/live/</code>. They depend on what the sensor looks at, so they belong in your detector.</p>
+
+<h3>Which options to use</h3>
+<p>The package’s README turns this page’s results into advice. A trimmed version:</p>
+<div class="tablewrap"><table>
+  <thead><tr><th>Your situation</th><th>Setting</th><th>Why (measured in Lag Lab)</th></tr></thead>
+  <tbody>
+    <tr><td>Always</td><td><code>maxSpeedMps</code>: the target’s real top speed</td><td>Answers that would need a teleport are rejected only if this is set. The default, 6 m/s, fits a fast ball.</td></tr>
+    <tr><td>Always</td><td><code>authority</code>: the slow sensor’s name</td><td>The sensor that wins by persistence (section 9).</td></tr>
+    <tr><td>The fast detector can lock onto decoys and nothing else checks it</td><td>keep <code>localCheck</code> (the default)</td><td>On 22 live recordings it cut the worst RMSE from 36 to 21 cm.</td></tr>
+    <tr><td>The fast detector checks itself (identity, or your own perception checks)</td><td><code>localCheck: null</code></td><td>The cross-check then mostly hurts: it believes the slow sensor’s wrong answers and mutes a correct fast detector.</td></tr>
+    <tr><td>Moving decoys that look like the target, <strong>and a slow sensor you have checked can tell them apart</strong></td><td><code>identity: { objectWidthM }</code>, with <code>localCheck: null</code></td><td>Sim twin: 277 s more than 1 m off → 13 s. Real juggling footage: bad fast readings 37 → 1. But with a slow sensor that confuses them, identity hands that confusion to the fast detector (section 17).</td></tr>
+    <tr><td>Moving decoys, and you haven’t checked the slow sensor’s “which one”</td><td><code>identity: { objectWidthM, views: 2 }</code></td><td>Ask twice, once mirrored: section 17.</td></tr>
+    <tr><td>You don’t know the fast sensor’s noise</td><td><code>learnSigma</code>, <strong>only</strong> with a self-checking fast side</td><td>Clean detector: 9.8 → 6.2 cm. With one that locks onto decoys: worse, 15.2 → 20.3 cm.</td></tr>
+    <tr><td>Motion that isn’t predictable over the delay</td><td><code>estimator: 'adaptive'</code> (default)</td><td>It backs off prediction. On a juggled ball the newest reading is still best (16.4 vs 17.6 cm): nothing predicts what isn’t predictable.</td></tr>
+    <tr><td>The target can leave the sensors’ view</td><td><code>maxCoastMs: 1000</code>, and <code>absent()</code> with identity</td><td>The estimate stops instead of flying off, and “nothing here” votes against what was in the frame (section 16).</td></tr>
+    <tr><td>You want each reading fused exactly once, at a fixed delay</td><td><code>estimator: 'delayed'</code></td><td>PX4-style (section 11).</td></tr>
+  </tbody>
+</table></div>
+<p class="aside">The full table, the API reference and the limits are in <code>packages/lag-layer/README.md</code>.</p>
+
+<h3>A scene with no Lag Lab in it</h3>
+<p>The package ships one example that uses none of Lag Lab’s code: <code>node packages/lag-layer/examples/two-sensors.mjs</code>. A fast detector (33 ms late, 2 cm of <span class="term" data-term="noise">noise</span>) sees the ball and an identical twin, without knowing which is which. A VLM answers 1.2 s late every 1.2 s, and 10% of its answers are about the twin. Totals over <span class="term" data-term="seed">seeds</span> 1–10, 60 s each:</p>
+<div class="tablewrap"><table>
+  <thead><tr><th></th><th class="num">Median error (median of seeds)</th><th class="num">Time more than 0.5 m off, total</th><th class="num">Seeds with any</th></tr></thead>
+  <tbody>
+    <tr><td>Newest arrival</td><td class="num">3.8 cm</td><td class="num">72.3 s</td><td class="num">10</td></tr>
+    <tr><td>Layer, no checks</td><td class="num">102.6 cm</td><td class="num">309.1 s</td><td class="num">7</td></tr>
+    <tr><td>Layer, default cross-check</td><td class="num">3.2 cm</td><td class="num">11.5 s</td><td class="num">7</td></tr>
+    <tr class="best"><td>Layer, identity, cross-check off</td><td class="num"><strong>3.2 cm</strong></td><td class="num"><strong>6.6 s</strong></td><td class="num"><strong>2</strong></td></tr>
+    <tr><td>Layer, identity + cross-check</td><td class="num">3.2 cm</td><td class="num">11.5 s</td><td class="num">7</td></tr>
+  </tbody>
+</table></div>
+<p>With no checks, the fast detector locks onto the twin and the layer follows it faithfully: rewind fixes <em>when</em>, not <em>whether</em> (section 9). The cross-check rescues the lock-ons, but it believes the VLM’s wrong answers. Identity removes both problems. Its 6.6 s come from two seeds whose start-up guess was the twin, before enough answers had voted.</p>
+
+<h3>What this shows</h3>
+<p>The ideas on this page fit in one small, tested module, with one honest rule for its users: stamp every reading with when it was <em>captured</em>, on your clock. Its limits are written down too. One target, moving in 2D at constant velocity. One authority. One clock. And identity is only as good as the slow sensor’s “which one”. One more limit was still open when the package was written: everything so far used a camera bolted to the ceiling. On a robot, the camera moves, and then even a perfectly stamped late answer is in the wrong place. That is the next section.</p>
+
+<!-- 16 ----------------------------------------------------------------- -->
+<h2 id="camera"><span class="n">16</span>A moving camera</h2>
+
+<p>Every camera so far hung from the ceiling and saw the whole 20 × 12 m world. A real robot carries its camera, and that breaks two things at once.</p>
+<ul>
+  <li><strong>The scenery map.</strong> Section 13’s fix learns what each <em>pixel</em> normally looks like. When the camera moves, the scenery slides across the pixels, and all of it looks new.</li>
+  <li><strong>What a late answer means.</strong> A slow answer says “the ball is at this pixel”. But its frame was taken 1.2 s ago, and the pixel is relative to where the camera was <em>then</em>. Read it with today’s camera position and you put the ball in the wrong place, however perfect its timestamp.</li>
+</ul>
+<p>To test this, <code>live.camera: { mode: 'robot' }</code> mounts a 10 × 6 m overhead camera (320 × 192 px, a quarter of the scene) on the robot, which chases the estimate. Both sensors see only that window. The robot knows where it is from <span class="term" data-term="odometry">odometry</span>, with realistic flaws: a 3% scale error, a <span class="term" data-term="randomwalk">random walk</span> and 1 cm of jitter per frame. So its own <span class="term" data-term="ego">pose</span> is a little wrong, and gets more wrong the further it drives.</p>
+
+<h3>Three pieces</h3>
+<p><strong>1. A scenery map in the world, not in the image.</strong> The background now lives in a <span class="term" data-term="worldframe">world frame</span>: cells on the floor, 16 per meter. Each frame is warped into it using the camera’s pose, and the background is warped back out to compare against the frame. The map learns cells as the camera sees them. A cell never seen before is filled in from the current frame, except around the estimate, so the ball isn’t learned as part of the floor.</p>
+<p><strong>2. <span class="term" data-term="registration">Registration</span>.</strong> Odometry drifts, so the robot can’t fully trust where it thinks the camera is. Each frame is therefore slid over the map to find where it fits best: first in whole pixels, up to 3 px each way, then in fractions of a pixel. The shift that fits best is a correction on top of odometry. (ROS robots do the same thing, under the name <code>map → odom</code>: odometry for smooth short-term motion, a map match to stop the drift.) On a laptop the local detector then takes 3.3 ms per frame, against 0.5 ms with the fixed camera’s pixel map.</p>
+<p><strong>3. Convert at capture time.</strong> Every frame’s pose is stored in a pose history (<code>createPoseHistory</code>, now in the package). A late answer is turned from pixels into meters with the pose from the moment its frame was taken, not the moment it lands. It is rewind &amp; replay’s idea again, applied to the camera instead of the target.</p>
+
+<h3>Result: registration gives back the fixed camera’s numbers</h3>
+<p>The perception bench from section 13: simulated VLM, seeds 1–10, 60 s each, with the scenery map, the appearance check and identity on, and the cross-check off.</p>
+<div class="tablewrap"><table>
+  <thead><tr><th></th><th class="num">Adaptive RMSE, median of seeds</th><th class="num">Time more than 1 m off</th><th class="num">Pose error p50 / p95</th></tr></thead>
+  <tbody>
+    <tr><td>Fixed camera (the baseline)</td><td class="num">2.7 cm</td><td class="num">0 s</td><td class="num"></td></tr>
+    <tr><td>Moving, exact pose</td><td class="num">2.8 cm</td><td class="num">0 s</td><td class="num">0</td></tr>
+    <tr><td>Moving, odometry alone</td><td class="num">48.5 cm</td><td class="num">26.8 s</td><td class="num">31 / 151 cm</td></tr>
+    <tr class="best"><td>Moving, odometry + registration</td><td class="num"><strong>2.9 cm</strong></td><td class="num"><strong>0 s</strong></td><td class="num"><strong>0.9 / 2.6 cm</strong></td></tr>
+    <tr><td>Moving, no scenery map</td><td class="num">61.2 cm</td><td class="num">70.2 s</td><td class="num">0</td></tr>
+    <tr><td>Moving, the fixed camera’s pixel map, no appearance check</td><td class="num">38.5 cm</td><td class="num">68.3 s</td><td class="num">0</td></tr>
+    <tr><td>Moving, world map + registration, no appearance check</td><td class="num">2.9 cm</td><td class="num">0 s</td><td class="num">0.9 / 2.6 cm</td></tr>
+    <tr><td>GDINO profile, fixed / moving + registration</td><td class="num">7.9 / 8.2 cm</td><td class="num">0 s</td><td class="num">1.2 / 2.8 cm</td></tr>
+  </tbody>
+</table></div>
+<p class="aside">Pose error is how far the robot’s idea of the camera’s position is from the truth, median and 95th percentile.</p>
+<p>Odometry alone drifts to a 31 cm median pose error, and the tracking error follows it to 48.5 cm. With registration the pose is right to about a centimeter, and tracking is back where the fixed camera was. The world map does the job the pixel map did: without the appearance check, the old pixel map collapses on a moving camera (38.5 cm), and the world map doesn’t (2.9 cm).</p>
+
+<h3>Bugs on the way</h3>
+<p>Each of these is a general trap, not a Lag Lab quirk:</p>
+<ul>
+  <li><strong>Register against a frozen reference.</strong> Matching each frame against a map that the same frames are teaching lets the two drift off together. Even with perfect odometry they drifted 0.3 m. The reference is now the average of each cell’s first 20 sightings, and then it stops learning.</li>
+  <li><strong>Blur before matching.</strong> On sharp images, the fine search snaps to whole pixels (1.6 cm off on an identical frame).</li>
+  <li><strong>Keep the target out of the reference.</strong> On one seed the ball’s first position was learned into the reference, registration followed the ball instead of the floor, and the estimate ended 8 m off.</li>
+  <li><strong>Convert at capture time, even when it seems not to matter.</strong> Here, converting with the pose at <em>arrival</em> cost only 0.4 cm (3.3 vs 2.9 cm). That is luck: the camera follows the ball, so during the lag the robot moves the same way the ball does, and the two errors mostly cancel. A camera that pans away or a robot that turns gets no such luck. The package’s own test shows the full error: the distance driven during the lag.</li>
+</ul>
+
+<h3>A wrong first guess was fatal</h3>
+<p>With a decoy in the scene, the moving camera at first did far worse than the fixed one. With the twin (the identical second ball from section 14), it was 70.3 s more than 1 m off, against 13.1 s. Traces of the worst runs showed why. At the start the window holds both the ball and the twin, and identity has no votes yet, so the first pick is a guess. When the guess is the twin, the robot drives after it, and the real ball leaves the window about 2 s later, before a single vote could correct anything. From then on the VLM finds no ball in most frames (7 of 9), and nothing ever brings the camera back. A fixed camera makes the same wrong guess, but its VLM still sees everything, and the votes fix it within a few seconds.</p>
+<p>The fix is not to move on a guess. With <code>camera.holdUntilIdentified: true</code> the robot stays put while identity has no target yet and sees more than one candidate, for at most 10 s. The estimate keeps running; only the robot waits, with both candidates in view, until the late answers have voted.</p>
+<div class="tablewrap"><table>
+  <thead><tr><th>Moving camera + registration, seeds 1–10, time more than 1 m off</th><th class="num">Chasing at once</th><th class="num">Holding until identified</th><th class="num">Fixed camera</th></tr></thead>
+  <tbody>
+    <tr><td>VLM profile, twin</td><td class="num">70.3 s</td><td class="num"><strong>13.5 s</strong></td><td class="num">13.1 s</td></tr>
+    <tr><td>VLM profile, moving square</td><td class="num">58.0 s</td><td class="num">0.5 s</td><td class="num">0.2 s</td></tr>
+    <tr><td>VLM profile, no decoy</td><td class="num">0 s</td><td class="num">0 s (never holds)</td><td class="num">0 s</td></tr>
+    <tr><td>GDINO profile, twin</td><td class="num">35.7 s</td><td class="num">35.2 s</td><td class="num">0.1 s</td></tr>
+  </tbody>
+</table></div>
+<p>On the twin, the hold lasts 1.6–4.4 s, and one seed goes from 11 m RMSE to 5.9 cm. What is left (13.5 s) comes from two seeds that fail the same way with a fixed camera, so they are identity’s problem, not the camera’s. And honestly, the moving square’s rescue is not the hold: on that seed the tracker never saw two candidates, so the robot never held, and the run changed by chance.</p>
+
+<h3>A target that outruns the window</h3>
+<p>The GDINO row didn’t move. In that profile the target runs at 2.5 m/s and crosses the 6 m-tall window in about a second, before any hold can matter. The robot followed the twin until the ball happened to wander back into view, 16 s later. Three opt-in pieces deal with that:</p>
+<ul>
+  <li><strong>“Not in this frame” is an answer</strong> (<code>live.absentVotes</code>). A late answer that found nothing votes <em>against</em> every track that was inside its frame at capture time. A track at −1.5 votes or less is known not to be the target, and the detector never falls back to it. It takes two net “nothing” answers, because a model sometimes says “nothing” when the target is there.</li>
+  <li><strong>Search</strong> (<code>camera.search</code>). Two “nothing” answers in a row, at least 1 s apart, with nothing found in between, mean the target is lost. The robot stops chasing the estimate and drives the camera through views: first where the target was last reported, then camera-sized views over the world, nearest first.</li>
+  <li><strong>Stop <span class="term" data-term="coasting">coasting</span></strong> (<code>estimators.maxCoastMs: 1000</code>). With no reading for 1 s, the estimate stays put and its velocity goes to zero, instead of flying off at its last speed.</li>
+</ul>
+<div class="tablewrap"><table>
+  <thead><tr><th>Moving camera + registration + hold, seeds 1–10, time more than 1 m off</th><th class="num">Hold only</th><th class="num">+ absent votes</th><th class="num">+ search</th><th class="num">+ maxCoastMs (all)</th><th class="num">Fixed camera</th></tr></thead>
+  <tbody>
+    <tr><td>GDINO, twin</td><td class="num">35.2 s</td><td class="num">40.6 s</td><td class="num"><strong>3.9 s</strong></td><td class="num">3.9 s</td><td class="num">0.1 s</td></tr>
+    <tr><td>VLM, twin</td><td class="num">13.5 s</td><td class="num">12.4 s</td><td class="num">10.0 s</td><td class="num">10.4 s</td><td class="num">13.1 s</td></tr>
+    <tr><td>VLM, moving square</td><td class="num">0.5 s</td><td class="num"></td><td class="num"></td><td class="num">0.5 s</td><td class="num">0.2 s</td></tr>
+    <tr><td>VLM / GDINO, no decoy</td><td class="num">0 / 0 s</td><td class="num"></td><td class="num"></td><td class="num">0 / 0 s, identical per seed</td><td class="num">0 / 0 s</td></tr>
+  </tbody>
+</table></div>
+<p class="aside">The absent-vote columns used a −0.5 threshold; the “all” column uses the −1.5 default. At −0.5, one false “nothing” at start-up muted the real ball on one seed, which is why the default needs two.</p>
+<p>Absent votes alone make the fast twin case <em>worse</em> (35.2 → 40.6 s). They take the twin away from the detector, but nothing brings the ball back into view. They only pay off together with the search. On the worst GDINO seed the search lasts 1.3 s and needs one view, the place the ball was last reported, against 16 s lost before. The coasting limit barely moves these numbers, because the search already decides where the robot goes, but a lost estimate no longer leaves the world.</p>
+<p class="aside">Still open: the VLM twin’s remaining seconds come from two seeds that fail with the fixed camera too, at start-up. On one, the simulated VLM’s first two answers are both about the twin (a 1% chance at its 10% twin rate); on the other, the first answer matches no track. Following a track with a single vote, before there is an opinion, was tried and not kept: it sent two good seeds to the twin, because one vote is wrong too often.</p>
+
+<h3>A camera that turns</h3>
+<p>So far the camera slid but never rotated. With <code>camera.heading: 'velocity'</code> the robot’s body turns toward where it is going (up to 1.5 rad/s), and the camera turns with it. Odometry now includes a gyro, with a 2% scale error, a 0.57°/s <span class="term" data-term="bias">bias</span> and a random walk, and a heading error bends the whole driven path. Everything that maps between image and world (the renderer, the world map, the detector, the identity tracks, “nothing in this frame”, the search) now uses a pose with a heading, and registration searches the angle too. With heading 0 every formula comes down to the old one, and the earlier runs are bit-identical.</p>
+<div class="tablewrap"><table>
+  <thead><tr><th>Turning camera, VLM profile, seeds 1–10</th><th class="num">Adaptive RMSE, median of seeds</th><th class="num">Time more than 1 m off</th><th class="num">Pose error p50 / p95</th><th class="num">Heading error p50 / p95</th></tr></thead>
+  <tbody>
+    <tr><td>Exact pose</td><td class="num">2.9 cm</td><td class="num">0 s</td><td class="num">0</td><td class="num">0</td></tr>
+    <tr><td>Odometry + gyro alone</td><td class="num">94.7 cm</td><td class="num">168.9 s</td><td class="num">55 / 358 cm</td><td class="num">17.2° / 35.4°</td></tr>
+    <tr><td>Registration, position only</td><td class="num">86.0 cm</td><td class="num">125.2 s</td><td class="num">39 / 439 cm</td><td class="num">16.7° / 27.6°</td></tr>
+    <tr class="best"><td>Registration, position + heading</td><td class="num"><strong>3.2 cm</strong></td><td class="num"><strong>0 s</strong></td><td class="num"><strong>1.0 / 2.7 cm</strong></td><td class="num"><strong>0.06° / 0.12°</strong></td></tr>
+    <tr><td>The same, converted at arrival</td><td class="num">3.5 cm</td><td class="num">0 s</td><td class="num">1.0 / 2.7 cm</td><td class="num">0.07° / 0.12°</td></tr>
+    <tr><td>GDINO profile, registered</td><td class="num">8.3 cm</td><td class="num">0 s</td><td class="num">1.2 / 4.1 cm</td><td class="num">0.08° / 0.13°</td></tr>
+    <tr><td>Everything on, twin</td><td class="num">5.4 cm</td><td class="num">10.3 s (10.4 not turning)</td><td class="num">1.6 / 11.0 cm</td><td class="num">0.17° / 0.28°</td></tr>
+    <tr><td>Everything on, GDINO twin</td><td class="num">11.5 cm</td><td class="num">6.3 s (3.9 not turning)</td><td class="num">2.5 / 22.8 cm</td><td class="num">0.15° / 0.30°</td></tr>
+  </tbody>
+</table></div>
+<p>Registering the position alone is no better than odometry. A heading error of a few degrees turns the whole frame, so no sideways shift can line it up with the map. Search the angle too, and the heading is right to a tenth of a degree. Two bugs on the way: turning each pixel about its <em>corner</em> instead of its <em>center</em> (up to 0.7 px off, a steady 4.6 cm pose error, down to 1.0 cm once fixed), and searching each step size only once, which stopped short of the right angle because heading and position pull on each other. It has costs: the fast twin case is worse while turning (6.3 vs 3.9 s), because the search drives at 3.5 m/s and turns hard, and a 60 s run takes 45 s on the GPU box instead of 18.5 s.</p>
+
+<h3>Live, with the real VLM</h3>
+<p>Five live runs on the GPU box with every option above on (<code>data/recordings/vlm/camera/</code>). Adaptive RMSE was 5.3 / 4.7 / 2.4 / 6.0 / 1.9 cm, against 4.7 / 4.2 / 1.7 / 5.7 / 1.7 cm for the fixed camera. The pose was right to 0.8–1.5 cm (median), registration worked on 1799 of 1800 frames, and the local detector had no outliers. The live scene has no twin, so the robot never held or searched.</p>
+<div class="note">
+  <p><strong>The bug only a live run could find: a model can be bad at small pictures.</strong> On the first live attempt, Qwen2.5-VL was sent the 320 × 192 camera crop, and its answers had a median error of 54–74 cm. The filter <span class="term" data-term="gating">gated</span> 29–39 of them per run, so the robot was really tracking on the local detector alone. Offline, on the same scenes: the full 640 × 384 frame gave 5.7 cm, the crop 97.5 cm, and the crop blown up 2× 1.5 cm. The driver now sends the crop at 2× by default (<code>camera.remoteScale</code>), and live the VLM’s median error became 1.5–2.3 cm, with 0–1 answers gated. The bench’s simulated VLM is equally good at any image size, so it could never have shown this. The general lesson: check a model’s accuracy at the image size you will actually send it.</p>
+</div>
+<pre class="steps">node scripts/perception-bench.mjs --patch '{"live":{"sceneryMap":true,"localAppearance":true,
+     "localIdentity":true,"camera":{"mode":"robot","odometry":{"scale":0.03,"walkM2PerM":0.0004,
+     "jitterM":0.01},"register":{"radiusPx":3}}},"estimators":{"localCheck":null}}'
+     (the registered row of the first table, plus a camera table: pose error, time the ball was in view)</pre>
+
+<h3>What this shows</h3>
+<p>A moving camera adds a second thing that has to be known at capture time: not just <em>when</em> the photo was taken, but <em>where the camera was</em> when it was taken. Odometry alone isn’t good enough for that; matching each frame against a map of the floor is, and it brings the moving camera back to the fixed camera’s numbers. The new failures were about seeing, not timing. A robot that chases its first guess can drive the truth out of view, so it should wait for the late answers, treat “nothing here” as an answer, and go looking when the target is lost. All of this leans on identity, and identity leans on one assumption: that the slow sensor really knows which ball is the target. The next section tests that with a live twin and the real VLM, and it turns out not to be safe.</p>
+
+<!-- 17 ----------------------------------------------------------------- -->
+<h2 id="twin"><span class="n">17</span>A live twin, and asking twice</h2>
+
+<p>Section 14 fixed the bench’s twin with identity votes (277 s more than 1 m off → 13.1 s). But there the VLM’s knowledge of which ball is the target was simulated: it answered on the twin 10% of the time, by decree. Does a real VLM know? Mostly not, identity then does real harm, and there is a cheap way to notice: ask twice, once with the picture mirrored.</p>
+
+<h3>Live, identity was the problem</h3>
+<p>No VLM can tell identical balls apart, so the live twin (<code>split-brain.mjs --twin '&lt;style&gt;'</code>) gets a thin white ring, a mark the dark-blob local detector mostly can’t see. Offline, Qwen2.5-VL-3B’s top box was on the target 8 times of 20 for an identical twin and 25 of 40 for the thin ring; a ring wide enough for 20 of 20 is one section 13’s checks reject anyway. What the cheap detector can’t see, a 3B VLM barely sees either. Live, 5 <span class="term" data-term="seed">seeds</span> of 60 s, scored by adaptive predict’s <span class="term" data-term="rmse">RMSE</span> (section 11):</p>
+<div class="tablewrap"><table>
+  <thead><tr><th>Live, thin-ring twin, 3B</th><th class="num">RMSE, seeds 1–5 (cm)</th></tr></thead>
+  <tbody>
+    <tr><td>fixed camera, scenery + appearance, no identity</td><td class="num">4.5 / 4.1 / 3.7 / 5.7 / 1.6</td></tr>
+    <tr><td>fixed camera, + identity</td><td class="num">4.9 / <strong>379</strong> / 1.7 / <strong>1047</strong> / <strong>184</strong></td></tr>
+    <tr><td>moving camera, everything but identity</td><td class="num">5.7 / 4.8 / 3.0 / 6.1 / 2.9</td></tr>
+    <tr><td>moving camera, everything on</td><td class="num">5.9 / 4.7 / <strong>42.9</strong> / 6.0 / <strong>151</strong></td></tr>
+  </tbody>
+</table></div>
+<p class="aside">Bold: runs where the estimate followed the twin. Recordings in <code>data/recordings/vlm/twin/</code>; the moving camera is section 16’s.</p>
+<p>Without identity, the local side put 0–8 readings a run on the twin. With it, up to 1000. The VLM picked the twin on 14–88% of its answers, depending on the seed (seed 4, fixed camera: 27 of 38), and once its votes went to the twin, identity dragged a fast detector that had been right onto the wrong ball. In the bench it is the other way around: the local side is fooled and the votes are right.</p>
+<div class="note">
+  <p><strong>Identity from late answers pays only when the slow sensor is better at “which one” than the fast detector’s own rule</strong>, which is continuity: keep following the blob you were following.</p>
+</div>
+<p>But with no <span class="term" data-term="groundtruth">ground truth</span>, the layer can’t see which case it is in. Two guards were tried and dropped. <strong>Dominance</strong> (the leader needs twice the runner-up’s votes) hurt in the bench (13.1 → 33.5 s) and still let 2 of 5 live seeds fail. <strong>Vote purity</strong> can’t tell reliably wrong from reliably right: on the moving camera’s seed 3 the VLM chose the twin 30 times of 34, purity 1.0.</p>
+
+<h3>The mirror test, in plain words</h3>
+<p>Asked for “the black ball” with two nearly identical balls in view, a VLM either looks at the balls or falls back on a habit, like taking the one on the right. You can tell the two apart without knowing which ball is the target. Show it the same picture flipped left to right, and map its answer back:</p>
+<ul>
+  <li><strong>A model that picks by appearance</strong> picks the <em>same ball</em> in both views. The ball moved to the other side, and the answer moved with it.</li>
+  <li><strong>A model that picks by position</strong> picks <em>the other ball</em> in the mirrored view. The answer stayed on its side, and that side now holds the other ball.</li>
+</ul>
+<div class="tablewrap"><table>
+  <thead><tr><th>Target on the left, twin on the right</th><th>Picks by appearance</th><th>Picks “the right-hand ball”</th></tr></thead>
+  <tbody>
+    <tr><td>Image as sent</td><td>target (left)</td><td>twin (right)</td></tr>
+    <tr><td>Image mirrored: target now on the right</td><td>target (right)</td><td>target (right)</td></tr>
+    <tr><td>Same ball both times?</td><td><strong>yes</strong></td><td><strong>no</strong></td></tr>
+  </tbody>
+</table></div>
+<p>The test never says which ball is right, only whether the answer follows the ball or the side. That is what vote purity couldn’t answer: a position-picker can be perfectly one-sided, but not consistent across a mirror. Offline, 40 scenes, each sent as is and mirrored (3B, thin-ring twin, the robot camera’s crop at 2×):</p>
+<div class="tablewrap"><table>
+  <thead><tr><th>Query</th><th class="num">Answers on target / twin (of 80)</th><th class="num">Picked the right-hand ball</th><th class="num">Same ball in both views</th></tr></thead>
+  <tbody>
+    <tr><td>“the black ball”</td><td class="num">48 / 32</td><td class="num">60 of 80</td><td class="num">18 of 40</td></tr>
+    <tr><td>“the plain black ball”</td><td class="num">44 / 36</td><td class="num">64 of 80</td><td class="num">12 of 40</td></tr>
+    <tr><td>“the black ball without a white ring”</td><td class="num">56 / 20</td><td class="num">48 of 76</td><td class="num">25 of 36</td></tr>
+    <tr><td>“the all-black ball, not the one with a white rim”</td><td class="num">63 / 17</td><td class="num">45 of 80</td><td class="num">33 of 40</td></tr>
+  </tbody>
+</table></div>
+<p>Asked for “the black ball”, Qwen mostly picks <strong>by position</strong>: the right-hand ball, 75% of the time. That explains the live spread: how often it was wrong depended on which side the twin happened to be. This is a <span class="term" data-term="sidebias">side bias</span>, and naming the difference in the query mostly removes it.</p>
+
+<h3>Free tests, inside frames already sent</h3>
+<p>Sending every frame twice would halve an already slow sensor, so the layer alternates (<code>live.remoteMirror: 'alternate'</code>, <code>localIdentity: { views: 2 }</code>): every other frame sent is mirrored, and its answer mirrored back. Each answer and the one before it are then a free <span class="term" data-term="mirrortest">mirror test</span>, counted when a second track was in view. Identity gets a say only while both hold:</p>
+<ul>
+  <li><strong>The answers agree across views:</strong> a <span class="term" data-term="mirrorconsistency">consistency</span> score, (agree + 1) / (tests + 3), of at least 0.65.</li>
+  <li><strong>They are <span class="term" data-term="decisiveness">decisive</span>:</strong> at least 70% of contested votes go to the track already leading. This catches mistakes that come in streaks: on the fixed camera’s whole frame, Qwen was 50/50 on which ball but 61% consistent with itself.</li>
+</ul>
+<p>Otherwise identity stays out, and continuity decides as if identity were off.</p>
+<div class="calc">
+  <p>Right 90% of the time: the same ball in both views if right twice or wrong twice, 0.9 × 0.9 + 0.1 × 0.1 = <strong>0.82</strong>. Trusted.</p>
+  <p>The right-hand ball 75% of the time: the same ball only if it takes the right in one view and the left in the other, 2 × 0.75 × 0.25 ≈ <strong>0.38</strong>. Kept out.</p>
+  <p>The +1 and +3 start every sensor at 1/3, untrusted. Two agreeing tests give 3/5 = 0.6, still out; three give 4/6 ≈ 0.67, in. That is four answers, about 6 s.</p>
+</div>
+<p class="aside">The view must alternate over frames actually <em>sent</em>. The first live runs took it from the frame counter, and with most frames dropped (<code>maxInFlight</code> 1), nearly every frame sent had the same view.</p>
+
+<h3>The bench, with a position-picker on purpose</h3>
+<p><code>--twin-bias 0.75</code> makes the bench’s VLM take the right-hand ball of the frame as sent, 75% of the time. Time more than 1 m off, 10 seeds, VLM profile, twin stress:</p>
+<div class="tablewrap"><table>
+  <thead><tr><th>Slow sensor</th><th class="num">Fixed: no identity</th><th class="num">identity</th><th class="num">+ mirror test</th><th class="num">Moving: no identity</th><th class="num">everything on</th><th class="num">+ mirror test</th></tr></thead>
+  <tbody>
+    <tr><td>honest (twin 10% of the time)</td><td class="num">277.2 s</td><td class="num"><strong>13.1 s</strong></td><td class="num">34.3 s</td><td class="num">154.7 s</td><td class="num"><strong>10.4 s</strong></td><td class="num">26.6 s</td></tr>
+    <tr><td>by position, identical twin</td><td class="num">277.2 s</td><td class="num"><strong>197.4 s</strong></td><td class="num">323.5 s</td><td class="num">170.5 s</td><td class="num">69.8 s</td><td class="num"><strong>69.3 s</strong></td></tr>
+    <tr><td>by position, thin-ring twin</td><td class="num"><strong>74.9 s</strong></td><td class="num">194.7 s</td><td class="num">121.1 s</td><td class="num">61.1 s</td><td class="num">67.0 s</td><td class="num"><strong>41.6 s</strong></td></tr>
+  </tbody>
+</table></div>
+<p class="aside">Bold: the best of each camera’s three columns.</p>
+<p>No column wins everywhere. With an honest VLM the test costs time: three agreeing tests (about 6 s) instead of two votes (about 3.6 s), so the 4 of 10 seeds that start on the twin stay there longer. With a position-picker it beats identity on three of four, but on the fixed camera with the ringed twin, identity off is better still. With an identical twin <em>and</em> a position-picker, nothing is good: two confused sensors can’t be fused into one that knows.</p>
+
+<h3>Live: safe, not useful</h3>
+<p>The live runs again, now with the mirror test, and with the descriptive query (“the all-black ball, not the one with a white rim”). Compare with the table above:</p>
+<div class="tablewrap"><table>
+  <thead><tr><th>Live, thin-ring twin, 3B</th><th class="num">RMSE, seeds 1–5 (cm)</th></tr></thead>
+  <tbody>
+    <tr><td>fixed camera, identity + mirror test</td><td class="num">4.4 / 4.2 / 3.5 / 5.7 / 1.5</td></tr>
+    <tr><td>moving camera, everything on + mirror test</td><td class="num">5.9 / 4.6 / 3.0 / 6.0 / 3.4</td></tr>
+    <tr><td>fixed camera, descriptive query, identity</td><td class="num">4.5 / <strong>511</strong> / 1.7 / <strong>504</strong> / 1.5</td></tr>
+    <tr><td>fixed camera, descriptive query, identity + mirror test</td><td class="num">4.6 / 4.2 / 3.5 / 5.7 / <strong>107</strong></td></tr>
+    <tr><td>moving camera, descriptive query, everything on</td><td class="num"><strong>125</strong> / 4.7 / 2.3 / 5.9 / 3.3</td></tr>
+    <tr><td>moving camera, descriptive query, everything on + mirror test</td><td class="num">5.8 / 4.6 / 5.3 / 5.9 / 3.2</td></tr>
+  </tbody>
+</table></div>
+<p class="aside">Bold: runs where the estimate followed the twin.</p>
+<p>With the plain query, the mirror test turned five failures in ten runs into none, by keeping identity out: consistency ended at 0.30–0.65 and decisiveness at 0.28–0.61, so identity was held back on 89–96% of frames. Qwen passed in no live setup, not even the best one offline (descriptive query on the 2× crop, 33 of 40 the same ball): live, 58 of 97 contested tests (60%). What it costs, and what it can’t catch:</p>
+<ul>
+  <li><strong>A slower start</strong> (bench: 13.1 → 34.3 s). With a 1-in-2 starting score instead of 1-in-3, a position-picker that agreed with itself once by chance sent the estimate to the twin for good (209.8 s on the ringed twin).</li>
+  <li><strong>Decisive, consistent and wrong passes.</strong> On the fixed camera’s descriptive seed 5 (the 107), Qwen picked the twin 11 answers in a row (13 s), so both checks passed. At 32 px/m the ring is about 2 px wide (over the run: 21 on the target, 23 on the twin; on the 2× crop, 79% right). No check without ground truth catches that, and a position-picker can look consistent by chance too (bench seed 5: the twin on 8 of 12 mirrored answers, where 3 were expected).</li>
+</ul>
+
+<h3>A bigger VLM passes, with nothing to win</h3>
+<p>Qwen2.5-VL-7B (fp16, 16.5 GB on the A10), the same 40 scenes offline:</p>
+<div class="tablewrap"><table>
+  <thead><tr><th>Query</th><th class="num">3B: on target / twin</th><th class="num">7B: on target / twin</th><th class="num">3B: same ball both views</th><th class="num">7B: same ball both views</th></tr></thead>
+  <tbody>
+    <tr><td>“the black ball”</td><td class="num">48 / 32</td><td class="num">56 / 19</td><td class="num">18 of 40</td><td class="num">26 of 35</td></tr>
+    <tr><td>“the all-black ball, not the one with a white rim”</td><td class="num">63 / 17</td><td class="num">66 / 9</td><td class="num">33 of 40</td><td class="num">31 of 36</td></tr>
+  </tbody>
+</table></div>
+<p>The 7B takes the right-hand ball 60% of the time instead of 75%, but it is slower: 2.8 s per answer on the whole frame, 1.6–1.9 s on the crop (21 and 25–33 answers a minute, against 44 for the 3B). Live, thin-ring twin:</p>
+<div class="tablewrap"><table>
+  <thead><tr><th>Live, 7B</th><th class="num">RMSE, seeds 1–5 (cm)</th></tr></thead>
+  <tbody>
+    <tr><td>fixed camera, no identity</td><td class="num">4.4 / 4.1 / 3.8 / 5.6 / 1.5</td></tr>
+    <tr><td>fixed camera, identity</td><td class="num">4.4 / <strong>306</strong> / <strong>705</strong> / 5.6 / 1.6</td></tr>
+    <tr><td>fixed camera, identity + mirror test</td><td class="num">4.4 / 4.2 / 3.7 / 5.6 / 1.7</td></tr>
+    <tr><td>moving camera, everything on</td><td class="num"><strong>126</strong> / 4.7 / 3.5 / 5.9 / 3.1</td></tr>
+    <tr><td>moving camera, everything on + mirror test</td><td class="num">5.7 / 4.6 / 2.6 / 5.9 / 3.4</td></tr>
+    <tr><td>moving camera, descriptive query, everything on + mirror test</td><td class="num">5.8 / 4.6 / 2.7 / 6.1 / 3.6</td></tr>
+  </tbody>
+</table></div>
+<p class="aside">Bold: runs where the estimate followed the twin. Recordings in <code>data/recordings/vlm/twin7b/</code>. With the appearance check off too, identity changed almost nothing: 5.7 / 4.7 / 5.0 / 6.0 / 2.9 cm without it, 5.7 / 4.6 / 5.1 / 6.1 / 3.2 with it.</p>
+<p>On the moving camera the 7B passed the mirror test, a first: identity was trusted for more than half the run on 6 of its 15 moving-camera runs (consistency up to 0.87, decisiveness up to 0.93), with no harm. On the whole frame, ring 2 px, it never passed (0.41–0.63). Without the test, identity failed on 3 of 15 runs, once with a VLM right on 17 of 20 answers.</p>
+<p>But identity had nothing to fix. With it off, the fast side was on the twin for at most 12 of 1,800 frames: the moving camera keeps the ball mid-crop, and the twin rarely comes close. This scene can show identity doing harm and the mirror test stopping it, not identity helping. That needs a twin the fast side follows (one that crosses the target’s path) and a slow sensor that can tell them apart.</p>
+
+<h3>Is it new?</h3>
+<p>Mostly not, and the parts have names (a sourced survey: <a href="docs/prior-art-identity.md">docs/prior-art-identity.md</a>).</p>
+<ul>
+  <li><strong>Known:</strong> swapping where two candidates sit and checking that the choice follows the content. LLM-judge papers call it <span class="term" data-term="positionconsistency">position consistency</span>, vision calls it <span class="term" data-term="fliptta">flip test-time augmentation</span>. Qwen2.5-VL’s side bias is documented: a November 2026 preprint (unreviewed) finds the 3B answers “left” on 71.0% of left/right questions where “left” is right 47.8% of the time; ours points right. And without labels, error rates need at least three independent sources to estimate, so with two, decisive, consistent and wrong can’t be caught.</li>
+  <li><strong>Apparently new</strong> (no precedent in about 25 searches per researcher): folding the mirror into frames already being sent, and using the running score online to gate a slow sensor’s identity votes in a tracker. An engineering combination of known parts.</li>
+  <li><strong>Not yet shown:</strong> the gate prevented harm live (ungated identity failed 5 of 10 runs with the 3B, 3 of 15 with the 7B) but never got to help; the bench’s 277 → 13 s is identity’s value, not the gate’s. The thresholds (0.65, 0.7, the 1-in-3 start) were tuned on the same runs, with 5 seeds per condition.</li>
+</ul>
+<p><strong>What this shows.</strong> Late answers carry identity only if the slow sensor really knows which one, and a fusion layer can’t take that on faith. Asking twice, once mirrored, checks for free for one common way of not knowing: picking by position. It turned identity from something that broke half the live runs into something that stays out of the way. Making it <em>help</em> live needs a scene where the fast detector really is fooled, and fresh seeds: both are in the <a href="#next">next steps</a>.</p>
+
+<!-- 18 ----------------------------------------------------------------- -->
+<h2 id="try"><span class="n">18</span>Try this</h2>
 <p>Open the <a href="./index.html">playground</a>. The panel on the right has: <strong>Robot drives with</strong> (which strategy the main, solid robot uses) and <strong>Compare all</strong> (show every strategy’s estimate at once); <strong>Target → Motion</strong> (Wander, Figure eight, Zigzag, Follow pointer); a group for each sensor, <strong>Local model</strong> and <strong>Remote model</strong>, with an on/off switch and sliders for Rate, Latency, Jitter, Noise and Drop; <strong>Tuning</strong> (Interpolation delay, Rewind history, Filter agility, Outlier gate, Trust the remote model); and <strong>Live</strong>, for real detectors (section 9). Under the map are the speed buttons (0.25×, 1×, 4×) and the seed. The chart shows each strategy’s error as a 0.3 s trailing average; the table shows the raw error now and the RMSE over the last 10 s.</p>
 <ol class="try">
   <li><strong>See the lag.</strong> Slow down to 0.25× and watch a hollow remote result appear behind the target, travel, and fill in when it lands. The gap between the hollow dot and the target is the remote model’s lag, about half a meter.</li>
@@ -916,28 +1481,22 @@ node scripts/replay.mjs data/recordings/own-wander-s1.json \
   <li><strong>Feel it yourself.</strong> Set Motion to <em>Follow pointer</em> and drive the target with your mouse or finger. Flick it and stop dead: you can see which robots overshoot, which lag, and which settle.</li>
 </ol>
 
-<!-- 12 ----------------------------------------------------------------- -->
-<h2 id="next"><span class="n">12</span>Next steps</h2>
+<!-- 19 ----------------------------------------------------------------- -->
+<h2 id="next"><span class="n">19</span>Next steps</h2>
+<p>Most of what the earlier version of this list asked for is now built: closed-loop replay (the perception bench, section 13), a simulated twin that can be wrong (sections 14 and 17), a smarter local detector (the scenery map and appearance check, section 13), and rewinding the robot’s own pose (the moving camera, section 16). What is open now is mostly about identity, and about turning results into evidence.</p>
 <ul>
-  <li><strong>Split brain is built</strong> (section 9), and three fixes are in (section 10). What is still open:
-    <ul>
-      <li><strong>More live runs of the local check.</strong> Six usable live runs are a small sample. Record more seeds and motions with the check on and off, especially zigzag, and look for any run where the capped gate keeps an honest local camera out after a sharp turn.</li>
-      <li><strong>Closed-loop replay.</strong> Because the camera frame is drawn by the sim from the recorded truth, a replay could draw the frames again and re-run the <em>local</em> detector near each rule’s own estimate, closing the loop for everything except the GPU. That would answer the question above without the GPU box.</li>
-      <li><strong>Filter on arrival’s worst moments.</strong> Runner-ups add 20 to 40 cm to its worst moment on two recordings, and the local check 9 cm on one. Both come from its old bug, judging readings at arrival time. It is the rung that shows the bug, so the point is to understand it, not to fix it.</li>
-      <li><strong>Persistent GPU mistakes, the last piece.</strong> The speed limit stops a pale ball far away from counting, but a pale ball close to the ball, or any decoy after the GPU has been ignored for a second or more, is still in reach. The decoys never move; a detector that remembers where it has seen stationary false positives could rule them out.</li>
-      <li><strong>More recordings.</strong> 22 recordings, a few of which decide every worst case, is still a small sample; record more seeds.</li>
-      <li><strong>A smarter local model.</strong> The detector already measures how round each blob is (a disc scores about 1, a square about 0.64) but only uses it when it has no hint. Using it always might stop most lock-ons at the source, so the local check would have less to catch.</li>
-      <li><strong>A sim twin that can be wrong.</strong> Give the simulated sensors occasional lock-ons and wild picks, so the sim can predict the both-live runs too, not just remote-only, and so the bench can show section 10’s rules helping, not just costing nothing.</li>
-      <li><strong>Switches in the playground</strong> for the speed limit, runner-ups and local check, next to Outlier gate and Trust the remote model.</li>
-      <li><strong>Steadier timing.</strong> In the first round the Node loop sometimes fell behind the wall clock (up to 16 ticks, 160 ms, on zigzag) and caught up in a burst, which adds delay the twin doesn’t model. In the 12 recorded runs of section 9 it never fell more than 4 ticks behind, but nothing guarantees that.</li>
-    </ul>
-  </li>
-  <li><strong>Rewind your own pose, not just the target’s.</strong> The closest robot twin of client-side prediction and reconciliation is ego-pose estimation. The robot predicts its own <span class="term" data-term="ego">ego pose</span> from <span class="term" data-term="odometry">odometry</span> and its own motor commands (fast, but it drifts), and corrects with late absolute fixes from a camera or GPS. When a fix arrives, rewind to its timestamp, correct, and replay your own control inputs since then. That is exactly “snap to the server’s state, replay inputs 3 and 4”.</li>
+  <li><strong>A live scene where identity has something to fix.</strong> In every live twin run so far, the fast detector almost never followed the twin, so identity could only do harm or nothing (section 17). The next scene needs a twin the fast side <em>does</em> follow, for example one that crosses the target’s path or swaps places behind an occluder, with Qwen2.5-VL-7B as the slow sensor, since it is the first model that passed the mirror test live.</li>
+  <li><strong>Compare the mirror test with the obvious alternatives.</strong> Offline, on the recordings already made, gate each vote with: the model’s own token probabilities for its answer, a mirrored copy of the <em>same</em> frame (two queries, no scene change in between), several sampled answers, and agreement between the 3B and 7B models. Report how well each one flags wrong votes, and what each costs per answer. The prediction is that probabilities and sampling miss a model that is biased the same way every time; that has to be measured, not assumed.</li>
+  <li><strong>Pick the thresholds first, then test.</strong> The mirror test’s 0.65 and 0.7, and its skeptical start, were chosen while looking at the same runs they were judged on. Fix them on one set of seeds, test on fresh ones, use more than 5 seeds per condition, and report a range rather than a single number.</li>
+  <li><strong>Show the known limit on purpose.</strong> A slow sensor that is decisive, consistent under mirroring and wrong passes every check (section 17). Build that case deliberately, for example by asking for the ball <em>with</em> the white rim, so the limit is demonstrated rather than only stated.</li>
+  <li><strong>A slow sensor that can say “not here”.</strong> Qwen2.5-VL always returns a box, so “nothing in this frame” answers, and the camera search they drive (section 16), never fired live. A prompt or model that can answer “not in view” would let them work.</li>
+  <li><strong>Real objects, a real camera.</strong> The live twin is a rendered ball with a drawn ring, seen by a simulated camera. The same tests on footage of real, look-alike objects would show whether any of this carries over.</li>
+  <li><strong>Switches in the playground</strong> for the newer options (scenery map, identity, the mirror test, the moving camera), next to Outlier gate and Trust the remote model. Today they are config patches in the terminal.</li>
   <li><strong>A safety-biased authority.</strong> Add obstacles and a rule for disagreements: when one sensor reports an obstacle and another doesn’t, assume it’s there until a newer, trusted measurement rules it out. Then measure the trade-off: how many false stops do you buy for each collision you avoid?</li>
 </ul>
 
-<!-- 13 ----------------------------------------------------------------- -->
-<h2 id="glossary"><span class="n">13</span>Glossary</h2>
+<!-- 20 ----------------------------------------------------------------- -->
+<h2 id="glossary"><span class="n">20</span>Glossary</h2>
 <dl class="gloss" id="glossary-list"></dl>
 <noscript><p>The glossary is generated by JavaScript.</p></noscript>
 
