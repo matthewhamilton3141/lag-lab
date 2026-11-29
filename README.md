@@ -28,6 +28,7 @@ npm start          # http://localhost:5190  (reading at /reading.html)
 npm test           # headless sim tests
 npm run bench      # RMSE table + latency sweep in the terminal
 node scripts/perception-bench.mjs   # real local detector, closed loop, VLM-like referee (--profile gdino, --replay)
+node scripts/obstacle-bench.mjs     # obstacles: collisions vs false stops for each disagreement rule
 ```
 
 There are no dependencies. Node 20 or newer is enough.
@@ -481,5 +482,47 @@ This is the first live scene where identity has something to fix, and it fixes m
 The mirror test kept less than half of that gain (25% fewer readings on the twin, against 59%), and on seed 2 it made things worse (7 -> 82 cm). The 7B passed the test this time (the same ball in both views on 66 of 81 mirror tests, 81%), but identity was held back on 395-1,593 of 1,799 frames. Part of the reason is the purity check: in a swap, the VLM's corrections are votes for the track that is *not* leading, which is exactly what purity counts against. With purity off, the bench gets back part of the gap (132 -> 106 s on the moving camera). The rest is the skeptical start (three agreeing tests before any trust), which is paid again whenever the votes go quiet. Purity stays on by default: it is what caught the live streak of wrong answers above. The trade is now measured: the mirror test makes identity safe against a position-picking VLM (previous section) at the cost of much of its benefit against a fooled fast side when the VLM is right.
 
 `node scripts/perception-bench.mjs --stress twin --twin-motion '{"mode":"swap","offsetM":0,"roamMs":[12000,16000]}' --twin-style '{"haloGray":225}' --seeds 1,2,3,4,5,6,7,8,9,10 --patch '{"live":{"sceneryMap":true,"localAppearance":true,"localIdentity":true},"estimators":{"localCheck":null}}'` reproduces the fixed camera's identity row.
+
+## Obstacles: a safety-biased authority
+
+The same two late sensors, asked a different question: is the path ahead clear? `scripts/obstacle-bench.mjs` (rules in `src/sim/obstacles.js`) has a robot drive along a path at up to 1.5 m/s and brake whenever it believes an obstacle is within 1.5 m. Obstacles appear 1-10 m ahead, one every 4 s on average, and don't move. 40% stay 1-4 s (a person stepping in), the rest 6-15 s (a parked cart). The robot has no planner, so it can only wait. The sensors, picked loosely from the repo's profiles:
+
+- **fast** (local): 30 Hz, 40 ms late. Never sees 20% of obstacles, misses 10% of frames, and sees ghosts (0.3 a second, 0.1-0.6 s each).
+- **remote** (VLM-like): about once a second, 1.2 s late. Never sees 2%, misses 5% of answers, and puts a one-off phantom in 3% of them.
+
+Every rule faces the same obstacles, ghosts, misses and latencies (hashed per seed, frame and obstacle), so differences come from the rule.
+
+The safety-biased rule: anything either sensor reports is believed until a **newer** measurement from a sensor **trusted to see that spot** rules it out. Each sensor's report is cleared on its own, by one remote "nothing there" captured after it, or by 5 fast "nothing there" frames captured after it. Fast frames clear a remote report only if the fast sensor reported the same spot (within 0.35 m) at the moment the remote did (within 200 ms): a sensor that is blind to an obstacle can't vouch for its absence. A remote answer that lands after the fast sensor watched the obstacle leave is old news, and is cleared as it arrives.
+
+50 seeds x 60 s, totals. A false stop is the robot coming to a halt with no real obstacle within 2 m. False-stop time is the time it was told to stop with none there, waiting after an obstacle left included. The last column is against newest arrival.
+
+| Rule | Collisions | False stops | False-stop time | Distance per run | Cost per collision avoided |
+|---|---|---|---|---|---|
+| truth (for reference) | 0 | 0 | 0 s | 38.5 m | |
+| newest arrival (baseline) | 73 | 9 | 42 s | 45.1 m | |
+| remote only | 136 | 97 | 336 s | 44.5 m | none avoided |
+| either says obstacle (OR) | **27** | 77 | 387 s | 34.2 m | 1.5 false stops, 7.5 s |
+| safety-biased | 30 | 73 | **156 s** | **38.0 m** | 1.5 false stops, **2.7 s** |
+| safety-biased, only the remote clears | 21 | 173 | 591 s | 29.1 m | 3.2 false stops, 10.6 s |
+
+- **Newest arrival is the fast sensor** (the fast-only rule gives the same 73 collisions), and nearly all of its collisions are obstacles the fast sensor can't see. Trusting only the remote is worse: it sees them, but 1.2-2.2 s late.
+- **OR and the safety rule buy about the same number of false stops per collision avoided (1.5).** The difference is how long each one lasts. OR keeps the remote's last answer, 1-2 s old, after the fast sensor has watched the obstacle leave, so it waits 7.5 s per collision avoided. The safety rule lets the fast sensor withdraw what it saw leave: 2.7 s, and 38.0 m per run against 38.5 m for a robot that knows the truth.
+- **It is 3 collisions behind OR.** Of its 30, 18 are obstacles the fast sensor can't see that appeared less than 2.5 s before the hit, before any remote answer could arrive (OR: 16). 3 are obstacles neither sensor sees, and 5 follow a single remote answer that missed the obstacle (OR: 8). The other 4 are the price of trusting the fast sensor at a spot: it reported something (a ghost, or a second obstacle) right next to one it can't see, so its "clear" counted there. OR has none of those.
+- **Who may clear matters most.** Letting the fast sensor clear anything gives back almost every collision:
+
+| Clearing rule | Collisions | False stops | False-stop time | Distance per run |
+|---|---|---|---|---|
+| fast clears anything (5 frames) | 68 | 48 | 87 s | 43.1 m |
+| fast clears what it saw, 1 frame | 33 | 33 | 109 s | 39.7 m |
+| fast clears what it saw, 3 frames | 31 | 58 | 128 s | 38.5 m |
+| fast clears what it saw, 5 frames (default) | 30 | 73 | 156 s | 38.0 m |
+| fast clears what it saw, 10 frames | 28 | 96 | 212 s | 36.9 m |
+| default, but 2 remote clears needed | 26 | 75 | 210 s | 36.8 m |
+| only the remote clears | 21 | 173 | 591 s | 29.1 m |
+| only the remote clears, 2 needed | 12 | 181 | 893 s | 24.0 m |
+
+The trade depends on how often the fast sensor is blind. With `--patch '{"sensors":{"fast":{"blindRate":0.05}}}'` newest arrival collides 18 times and the safety rule 9, at 5.6 false stops (8.3 s) per collision avoided. With `blindRate` 0 it is 1 against 0, at 41 false stops. With a fast remote (Grounding DINO-like: 10 Hz, 250 ms) OR and the safety rule both collide twice, and OR has fewer false stops (18 against 41, same time). So with a trusted sensor that answers in time, plain OR is enough. The safety rule earns its place when the trusted sensor is slow.
+
+Limits: a 1-D path, obstacles that don't move, a robot that knows its own position exactly, and per-frame errors drawn independently (blindness is per obstacle). A collision removes the obstacle so the run can go on; a real one would be over. "Trusted to see that spot" is judged by position and time, not identity, which is where those 4 collisions come from. The sensor rates are assumptions, not measurements of real obstacle detection. `node scripts/obstacle-bench.mjs` prints both tables (about 14 s on one core). `--patch` changes any parameter, and `--seeds` / `--seconds` the run size.
 
 Other clips: `node scripts/make-clip.mjs` renders the before/after clips of the simulated scene (`node scripts/sim-recordings.mjs` first, for the two simulated ones). `docs/prior-art.md` is a sourced brief on what these techniques are called in tracking, robotics and games. `docs/prior-art-identity.md` does the same for identity and the mirror test: the check itself is a known idea (LLM-judge position consistency, flip test-time augmentation), Qwen2.5-VL's side bias is documented, and what we found no precedent for is folding the mirror into frames already being sent and using the score to gate a slow sensor's identity votes.
