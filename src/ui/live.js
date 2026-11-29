@@ -287,10 +287,14 @@ export function buildLivePanel({ world, controls, url, remember = true, onModeCh
     cctx.putImageData(img, 0, 0);
     camEmpty.hidden = true;
 
-    const ppm = FRAME.pxPerM * (W / FRAME.width); // detections are in world meters
+    // Detections are in meters. A moving camera's frame (live.camera) has its own pxPerM and
+    // shows only a window: the local hit is in the world, and a remote box is in the meters of
+    // the older frame it was about, so both go through the world into this frame's meters.
+    const ppm = fr.pxPerM ?? FRAME.pxPerM * (W / FRAME.width);
+    const toThis = cameraMapper(lf);
     cctx.font = '600 22px Inter, system-ui, sans-serif'; // drawn at native size, shown at about half
     cctx.textBaseline = 'bottom';
-    const dets = lf.remote?.dets ?? [];
+    const dets = (lf.remote?.dets ?? []).map(toThis.remote).filter(Boolean);
     dets.slice(0, 5).forEach((d, i) => {
       const w = (d.w || 0.8) * ppm, h = (d.h || 0.8) * ppm;
       const x = d.x * ppm - w / 2, y = d.y * ppm - h / 2;
@@ -300,13 +304,35 @@ export function buildLivePanel({ world, controls, url, remember = true, onModeCh
       if (d.score != null) tag(`${i === 0 ? 'GPU ' : ''}${d.score.toFixed(2)}`, x, y - 3);
     });
     const age = lf.remote ? lf.t - lf.remote.tCapture : null;
-    if (lf.local) {
-      const x = lf.local.x * ppm, y = lf.local.y * ppm, k = 16;
+    const local = lf.local ? toThis.local(lf.local) : null;
+    if (local) {
+      const x = local.x * ppm, y = local.y * ppm, k = 16;
       outlined(() => { cctx.beginPath(); cctx.moveTo(x - k, y); cctx.lineTo(x + k, y); cctx.moveTo(x, y - k); cctx.lineTo(x, y + k); cctx.stroke(); }, 3);
-      tag(localOffTarget(lf.local, dets, age) ? 'local (off target?)' : 'local', x + k + 4, y + 13);
+      tag(localOffTarget(local, dets, age) ? 'local (off target?)' : 'local', x + k + 4, y + 13);
     }
     camAge.textContent = age == null ? 'No remote answer yet'
       : `Boxes are from a frame taken ${Math.round(age)} ms before this one, so they trail the ball.`;
+  }
+  // Fixed camera: frame meters are world meters, nothing to do. Moving camera: world ->
+  // the newest frame's meters, through its estimated pose (what the robot believes).
+  function cameraMapper(lf) {
+    let cf = null;
+    try { cf = driver.cameraFrame?.() ?? null; } catch {}
+    const org = cf?.estOrigin;
+    if (!org) return { local: (p) => p, remote: (d) => d };
+    const h = org.heading || 0, c = Math.cos(h), s = Math.sin(h);
+    const fromWorld = (p) => {
+      const dx = p.x - org.x, dy = p.y - org.y;
+      return { x: c * dx + s * dy, y: c * dy - s * dx };
+    };
+    return {
+      local: (p) => ({ ...p, ...fromWorld(p) }),
+      remote: (d) => {
+        let w = null;
+        try { w = driver.cameraToWorld?.(lf.remote.tCapture, d) ?? null; } catch {}
+        return w && Number.isFinite(w.x) ? { ...d, ...fromWorld(w) } : null;
+      },
+    };
   }
   // A hint, not a fact: the robot never knows where the ball really is. It only knows the GPU's
   // newest answer, which is accurate but a few hundred ms old. If the local cross is more than

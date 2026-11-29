@@ -246,3 +246,10 @@ body[data-smoke] #smoke { display: block; padding: 12px 20px; margin: 0; font-fa
 .hint-field .seg { display: flex; }
 .hint-field .seg .btn { flex: 1; padding: 5px 8px; font-size: 12.5px; }
 .hint-field .note { margin-top: 2px; }
+
+/* Perception checks: a switch that needs another one sits under it; one that can't apply is greyed. */
+.check.perc.sub { margin-left: 22px; }
+.check.perc.off { opacity: 0.35; cursor: default; }
+.check.perc.off input { cursor: default; }
+.perc-note { margin-top: -6px; }
+.check.perc.sub + .perc-note { margin-left: 22px; }

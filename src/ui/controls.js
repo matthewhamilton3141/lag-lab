@@ -1,6 +1,7 @@
 // Builds the control panel and binds every input to world.setConfig.
 import { ESTIMATORS } from '../contracts.js';
 import { swatch } from './style.js';
+import { PERCEPTION_SWITCHES, perceptionState, perceptionPatch, normalizePerception, perceptionAvailability } from './perception.js';
 
 const SENSOR_FIELDS = [
   { key: 'rateHz',    label: 'Rate',    min: 1, max: 60,   step: 1,    fmt: (v) => `${v} Hz` },
@@ -244,10 +245,68 @@ export function buildControls({ world, getConfig, onActive, onCompare, onRestart
   tuning.append(trust, trustNote);
   syncers.push((c) => { setTrust(c.estimators.authorityRecover); paintTrust(c); });
 
+  // Perception checks (config.live.*, opt-in, all off by default). They change how the live
+  // models read a frame, so they only do anything while a live model runs (src/live/driver.js);
+  // each one is greyed out, with the reason, until the model it needs is live.
+  const live = { fast: cfg.sensors.fast?.source === 'live', slow: cfg.sensors.slow?.source === 'live' };
+  let pstate = normalizePerception(perceptionState(cfg.live));
+  const percLbl = document.createElement('div');
+  percLbl.className = 'field';
+  percLbl.innerHTML = '<span class="lbl"><span>Perception checks</span></span>';
+  const percNote = document.createElement('p');
+  percNote.className = 'note';
+  percNote.textContent = 'Opt-in checks on what the live models see. They do nothing on simulated sensors.';
+  tuning.append(percLbl, percNote);
+  const percRows = PERCEPTION_SWITCHES.map((sw) => {
+    const cb = checkbox(sw.label, pstate[sw.id], (on) => {
+      pstate = normalizePerception({ ...pstate, [sw.id]: on });
+      applyPerception();
+      // A new moving camera starts its odometry from scratch: start a fresh live driver.
+      if (sw.id === 'camera') onRestart();
+    });
+    cb.input.id = `perc-${sw.id}`;
+    cb.el.classList.add('perc');
+    if (sw.requires) cb.el.classList.add('sub');
+    const note = document.createElement('p');
+    note.className = 'note perc-note';
+    tuning.append(cb.el, note);
+    return { sw, cb, note };
+  });
+  const percPatch = () => perceptionPatch(pstate, { remoteLive: live.slow });
+  function paintPerception() {
+    for (const { sw, cb, note } of percRows) {
+      const a = perceptionAvailability(sw.id, pstate, { fastLive: live.fast, slowLive: live.slow });
+      cb.input.checked = pstate[sw.id];
+      cb.input.disabled = !a.enabled;
+      cb.el.classList.toggle('off', !a.enabled);
+      note.textContent = a.enabled ? sw.note : `${sw.note} ${a.why}`;
+    }
+  }
+  function applyPerception() {
+    world.setConfig(percPatch());
+    paintPerception();
+  }
+  paintPerception();
+  syncers.push((c) => {
+    // Keep the switches as they are if the config still says what they wrote (a reset keeps
+    // live.*); adopt the config if something else changed it.
+    const mine = percPatch().live, l = c.live ?? {};
+    const same = Object.keys(mine).every((k) => JSON.stringify(mine[k] ?? null) === JSON.stringify(l[k] ?? null)
+      || (!mine[k] && !l[k]));
+    if (!same) pstate = normalizePerception(perceptionState(l));
+    paintPerception();
+  });
+
   document.getElementById('panel').append(tuning);
 
   return {
     sync(c) { for (const s of syncers) s(c); },
-    setLive(name, on) { liveSetters[name]?.(on); },
+    setLive(name, on) {
+      liveSetters[name]?.(on);
+      if (!(name in live) || live[name] === on) return;
+      live[name] = on;
+      // The mirror test only goes into the config while the remote model is live.
+      applyPerception();
+    },
   };
 }
