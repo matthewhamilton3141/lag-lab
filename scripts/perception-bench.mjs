@@ -28,6 +28,9 @@
 //   thin-ringed twin in view: 0.75. With live.remoteMirror 'alternate', every other frame is
 //   "sent" mirrored, so its right-hand ball is the other one, and answers carry the view.
 // --twin-style <json>: how the twin is drawn, e.g. '{"ringGray":225}' (a VLM can tell it apart).
+// --twin-motion wander|swap: how the twin / moving square moves (src/sim/decoy.js). wander
+//   (default): its own path, rarely near the target. swap: it comes alongside the target and
+//   leaves along the target's path, so a nearest-to-the-estimate detector often follows it.
 // --stress <list>: harder scenes, comma-separated, each breaking one assumption:
 //     nohighlight   every dark ball is drawn without its specular spot (appearance cues)
 //     movingsquare  a dark square that wanders at 0.5 m/s (static-scenery assumptions)
@@ -53,7 +56,7 @@ import { createWorld } from '../src/sim/world.js';
 import { createLiveDriver } from '../src/live/driver.js';
 import { sceneLayout, renderFrame, renderCameraFrame } from '../src/live/scene.js';
 import { worldToFrame } from '../src/live/sceneryMap.js';
-import { createTarget } from '../src/sim/target.js';
+import { createDecoy } from '../src/sim/decoy.js';
 import { streamFor } from '../src/sim/rng.js';
 import { replayRecording } from '../src/sim/replay.js';
 
@@ -165,8 +168,10 @@ function createSlowSensor(seed, p, decoyAt = null, twinRate = 0, camera = null, 
 
 /** One closed-loop run. Returns the metrics for one seed. */
 export const STRESS = ['nohighlight', 'movingsquare', 'twin'];
+/** --twin-motion: 'wander' | 'swap' | { mode, ...decoy options } (src/sim/decoy.js). */
+export const motionOpts = (m) => (typeof m === 'string' ? { mode: m } : m ?? { mode: 'wander' });
 
-export function runPerceptionBench({ profile = 'vlm', seed = 1, seconds = 60, patch = {}, stress = [], twinStyle = null, twinRate = 0.1, twinBias = null, onTick = null } = {}) {
+export function runPerceptionBench({ profile = 'vlm', seed = 1, seconds = 60, patch = {}, stress = [], twinStyle = null, twinRate = 0.1, twinBias = null, twinMotion = 'wander', onTick = null } = {}) {
   for (const k of stress) if (!STRESS.includes(k)) throw new Error(`unknown stress ${k} (${STRESS.join(', ')})`);
   if (stress.includes('movingsquare') && stress.includes('twin')) throw new Error('movingsquare and twin: pick one');
   const P = PROFILES[profile];
@@ -184,11 +189,7 @@ export function runPerceptionBench({ profile = 'vlm', seed = 1, seconds = 60, pa
   const decoyKind = stress.includes('twin') ? 'ball' : stress.includes('movingsquare') ? 'square' : null;
   let decoy = null;
   const decoyPos = new Map();
-  if (decoyKind) {
-    const dcfg = { ...cfg, target: { motion: 'wander', speed: 0.5 } };
-    decoy = createTarget(() => dcfg, streamFor(seed, 'perception-bench:decoy'));
-    for (let k = 0; k < 2000; k++) decoy.step(TICK_MS, null);
-  }
+  if (decoyKind) decoy = createDecoy(cfg, seed, { ...motionOpts(twinMotion), tickMs: TICK_MS });
   const highlight = !stress.includes('nohighlight');
   // twinStyle: how the twin is drawn (scene.js ball styles), e.g. { ringGray: 225 } for one a VLM can tell apart.
   const extras = (o) => (decoyKind ? [{ kind: decoyKind, ...(decoyKind === 'ball' ? twinStyle ?? {} : {}), ...decoyPos.get(o.t) }] : null);
@@ -208,11 +209,16 @@ export function runPerceptionBench({ profile = 'vlm', seed = 1, seconds = 60, pa
   let inView = 0, viewTicks = 0;
   const truthAt = new Map();
   const fastSeen = []; // [tCapture, err] of local readings handed to the estimators
+  // The twin: where it was at each capture (5 s kept), and the local readings on it
+  // (within 0.4 m of the twin and not within 0.4 m of the target, as split-brain counts them).
+  const twinAt = new Map(), onTwinT = [];
   world.tap({
     onDeliver(m) {
       if (m.sensor !== 'fast') return;
       const tr = truthAt.get(m.tCapture);
       if (tr) fastSeen.push([m.tCapture, Math.hypot(m.x - tr.x, m.y - tr.y)]);
+      const d = twinAt.get(m.tCapture);
+      if (tr && d && Math.hypot(m.x - d.x, m.y - d.y) < 0.4 && Math.hypot(m.x - tr.x, m.y - tr.y) >= 0.4) onTwinT.push(m.tCapture);
     },
   });
 
@@ -226,10 +232,11 @@ export function runPerceptionBench({ profile = 'vlm', seed = 1, seconds = 60, pa
     const p = world.peek();
     truthAt.set(p.t, { x: p.truth.x, y: p.truth.y });
     if (decoy) {
-      decoy.step(TICK_MS, null);
+      decoy.step(TICK_MS, p.truth);
       const d = decoy.state();
       decoyNow = { x: d.x, y: d.y };
       decoyPos.set(p.t, decoyNow);
+      if (decoyKind === 'ball') { twinAt.set(p.t, decoyNow); twinAt.delete(p.t - 5000); }
       decoyPos.delete(p.t - 1000);
     }
     driver.tick();
@@ -242,7 +249,7 @@ export function runPerceptionBench({ profile = 'vlm', seed = 1, seconds = 60, pa
     }
     slow.tick(world, p.t, p.truth, cfg.live.remoteSigmaM);
     const s = world.sample();
-    onTick?.({ t: p.t, truth: p.truth, robot: p.robot, est: p.est, driver, sample: s }); // diagnostics
+    onTick?.({ t: p.t, truth: p.truth, robot: p.robot, est: p.est, driver, sample: s, decoy: decoyNow, decoyPhase: decoy?.phase() ?? null }); // diagnostics
     if (s.t <= WARMUP_MS) continue;
     for (const id of ids) {
       const e = s.err[id];
@@ -272,6 +279,15 @@ export function runPerceptionBench({ profile = 'vlm', seed = 1, seconds = 60, pa
     badSpanS: (() => { const b = seen.filter(([, e]) => e > OUT_M); return b.length ? [b[0][0] / 1000, b.at(-1)[0] / 1000] : null; })(),
     detOutliers: st.local.outliers, detHits: st.local.hits, detFrames: st.local.frames,
     slow: { ...slow.stats },
+    // Local readings on the twin after the warm-up, and how long each run of them lasted
+    // (gaps <= 300 ms joined), s. passes: how often a 'swap' twin came alongside.
+    twin: decoyKind === 'ball' ? (() => {
+      const ts = onTwinT.filter((t) => t > WARMUP_MS).sort((a, b) => a - b), eps = [];
+      let a = null, b = null;
+      for (const t of ts) { if (a !== null && t - b > EP_GAP_MS) { eps.push((b - a + 33) / 1000); a = null; } if (a === null) a = t; b = t; }
+      if (a !== null) eps.push((b - a + 33) / 1000);
+      return { onTwin: ts.length, episodes: eps, passes: decoy.stats()?.escorts ?? null };
+    })() : null,
     camera: moving ? { ...st.camera, inView: viewTicks ? inView / viewTicks : null } : null,
     lastError: st.lastError, // the driver swallows detector errors: a non-null here means a broken run
     wallMs,
@@ -334,6 +350,7 @@ function parseArgs(argv) {
     else if (a === '--twin-style') { o.twinStyle = JSON.parse(v); i++; }
     else if (a === '--twin-rate') { o.twinRate = Number(v); i++; }
     else if (a === '--twin-bias') { o.twinBias = Number(v); i++; }
+    else if (a === '--twin-motion') { o.twinMotion = v.startsWith('{') ? JSON.parse(v) : v; i++; }
     else if (a === '--replay') o.replay = true;
     else if (a === '--quiet') o.quiet = true;
     else throw new Error(`unknown flag ${a}`);
@@ -349,7 +366,7 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
     console.log(`replay, 30 Grounding DINO recordings: adaptive median ${cm(median(rows.map((r) => r.adaptive)))} cm, rewind median ${cm(median(rows.map((r) => r.rewind)))} cm`);
     if (o.json) writeFileSync(o.json, JSON.stringify(rows, null, 2));
   } else {
-    const rows = o.seeds.map((seed) => runPerceptionBench({ profile: o.profile, seed, seconds: o.seconds, patch: o.patch, stress: o.stress, twinStyle: o.twinStyle ?? null, twinRate: o.twinRate ?? 0.1, twinBias: o.twinBias ?? null }));
+    const rows = o.seeds.map((seed) => runPerceptionBench({ profile: o.profile, seed, seconds: o.seconds, patch: o.patch, stress: o.stress, twinStyle: o.twinStyle ?? null, twinRate: o.twinRate ?? 0.1, twinBias: o.twinBias ?? null, twinMotion: o.twinMotion ?? 'wander' }));
     for (const r of rows) if (r.lastError) console.error(`seed ${r.seed}: driver error: ${r.lastError}`);
     console.log(`\nPerception bench: profile ${o.profile}, ${o.seconds} s closed loop, sim time${o.stress.length ? `, stress ${o.stress.join('+')}` : ''}${Object.keys(o.patch).length ? `, patch ${JSON.stringify(o.patch)}` : ''}`);
     console.log(`${'seed'.padEnd(6)}${lpad('adapt', 8)}${lpad('rewind', 8)}${lpad('naive', 8)}${lpad('>1m s', 7)}${lpad('good', 6)}${lpad('out', 6)}${lpad('lock#', 7)}${lpad('lock s', 8)}${lpad('med', 6)}${lpad('max', 6)}${lpad('det out', 9)}${lpad('wall s', 8)}`);

@@ -23,6 +23,8 @@
 //   --twin <json>  a second, moving ball in the scene, drawn with this style (scene.js ball
 //                  styles: '{}' identical, '{"ringGray":225,"ringFrom":0.9}' a thin white ring);
 //                  same path as perception-bench's twin. The VLM is asked for the target as usual.
+//   --twin-motion wander|swap  how the twin moves (src/sim/decoy.js): wander (default), or swap:
+//                  it comes alongside the target and leaves along the target's path.
 //   --patch <json> a config patch (over DEFAULTS in src/contracts.js) merged into the
 //                  world config after every other flag, for the live run AND the sim
 //                  twin, e.g. '{"estimators":{"maxSpeedMps":0}}' or '{"live":{"maxAlts":0}}'.
@@ -40,8 +42,7 @@ import { runBench } from '../src/sim/bench.js';
 import { createLiveDriver } from '../src/live/driver.js';
 import { createRecorder } from '../src/sim/recording.js';
 import { renderFrame, renderCameraFrame } from '../src/live/scene.js';
-import { createTarget } from '../src/sim/target.js';
-import { streamFor } from '../src/sim/rng.js';
+import { createDecoy } from '../src/sim/decoy.js';
 
 const WARMUP_MS = 2000;
 
@@ -63,6 +64,7 @@ function parseArgs(argv) {
     else if (a === '--record') { out.record = v; i++; }
     else if (a === '--patch') { out.patch = parsePatch(v); i++; }
     else if (a === '--twin') { out.twin = v ? JSON.parse(v) : {}; i++; }
+    else if (a === '--twin-motion') { out.twinMotion = v.startsWith('{') ? JSON.parse(v) : v; i++; }
     else if (a === '--help' || a === '-h') { console.log(HELP); process.exit(0); }
     else { console.error(`unknown flag ${a}\n${HELP}`); process.exit(2); }
   }
@@ -92,7 +94,7 @@ function parsePatch(text) {
  */
 export async function runSplitBrain({
   url, seconds, motion, seed, remoteOnly, gate = DEFAULTS.estimators.gateChi2, hint = 'estimate',
-  record = false, date = null, patch: userPatch = {}, twin = null,
+  record = false, date = null, patch: userPatch = {}, twin = null, twinMotion = 'wander',
 }) {
   const patch = mergeConfig({
     seed, target: { motion },
@@ -110,13 +112,10 @@ export async function runSplitBrain({
   // from what this run used, even if DEFAULTS change in between.
   const configPatch = { ...patch, estimators: { ...world.peek().config.estimators } };
   const recorder = record ? createRecorder(world) : null;
-  // --twin: its own wander path (perception-bench's, pre-rolled 20 s), drawn into every frame.
+  // --twin: perception-bench's twin path (src/sim/decoy.js, --twin-motion), drawn into every frame.
   let decoy = null, decoyNow = null, twinStats = null;
   if (twin) {
-    const cfg0 = world.peek().config;
-    const dcfg = { ...cfg0, target: { motion: 'wander', speed: 0.5 } };
-    decoy = createTarget(() => dcfg, streamFor(seed, 'perception-bench:decoy'));
-    for (let k = 0; k < 2000; k++) decoy.step(TICK_MS, null);
+    decoy = createDecoy(world.peek().config, seed, { ...(typeof twinMotion === 'string' ? { mode: twinMotion } : twinMotion), tickMs: TICK_MS });
     decoyNow = decoy.state();
     twinStats = { onTwin: 0, onTarget: 0, slowOnTwin: 0, slowOnTarget: 0 };
   }
@@ -150,8 +149,9 @@ export async function runSplitBrain({
     while (ticks < due) {
       world.step();
       if (decoy) {
-        decoy.step(TICK_MS, null); decoyNow = decoy.state();
-        const t = world.peek().t;
+        const pk = world.peek();
+        decoy.step(TICK_MS, pk.truth); decoyNow = decoy.state();
+        const t = pk.t;
         decoyAt.set(t, { x: decoyNow.x, y: decoyNow.y }); decoyAt.delete(t - 5000);
         const tr = world.peek().truth; truthAt.set(t, { x: tr.x, y: tr.y }); truthAt.delete(t - 5000);
       }
@@ -185,7 +185,7 @@ export async function runSplitBrain({
     altMinScore: liveCfg.altMinScore, maxAlts: liveCfg.maxAlts,
     patch: userPatch ?? {},
   }) : null;
-  return { health, stats, rows, maxBehindTicks: maxBehind, recording, effective, twin: twin ? { style: twin, ...twinStats } : null, liveCfg: { altMinScore: liveCfg.altMinScore, maxAlts: liveCfg.maxAlts } };
+  return { health, stats, rows, maxBehindTicks: maxBehind, recording, effective, twin: twin ? { style: twin, motion: twinMotion, ...twinStats, decoy: decoy.stats() } : null, liveCfg: { altMinScore: liveCfg.altMinScore, maxAlts: liveCfg.maxAlts } };
 }
 
 /** The settings a merged world config actually runs with, under the names the flags use. */
@@ -264,7 +264,7 @@ function print(opts, live, twin) {
   }
   if (live.twin) {
     const w = live.twin;
-    console.log(`\nTwin ${JSON.stringify(w.style)}: readings within 0.4 m of the target / of the twin`);
+    console.log(`\nTwin ${JSON.stringify(w.style)}, ${JSON.stringify(w.motion)}${w.decoy ? ` (${w.decoy.escorts} passes)` : ''}: readings within 0.4 m of the target / of the twin`);
     console.log(`  local ${w.onTarget} / ${w.onTwin}   VLM ${w.slowOnTarget} / ${w.slowOnTwin}`);
   }
   if (live.maxBehindTicks > 5) console.log(`\n  note: the loop fell up to ${live.maxBehindTicks} ticks behind the wall clock`);

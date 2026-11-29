@@ -40,7 +40,9 @@ export function sceneLayout(seed = 1) {
  *   shading and shadow), 'square' = a dark square like the static ones. A 'ball' may carry
  *   a style: bodyGray / rimGray (another shade), stripes (n lighter bands, stripeGray, 75 by
  *   default: still darker than the local detector's threshold, so to it a ball is a ball),
- *   ringGray (a light ring from ringFrom x radius, 0.72, to the edge).
+ *   ringGray (a light ring from ringFrom x radius, 0.72, to the edge), haloGray (a light
+ *   ring just OUTSIDE the ball, out to haloTo x radius, 1.25: the dark disc the local detector
+ *   sees is the target's own, so only something that sees the ring can tell them apart).
  *   targetStyle (default none): the same style for the target itself.
  * @returns {{width:number, height:number, data:Uint8Array}} row-major gray, 0 = black
  */
@@ -246,6 +248,15 @@ function drawBall(img, xm, ym, rm, body, rim, highlight, style = null) {
   const stripes = style?.stripes ?? 0, stripeGray = style?.stripeGray ?? 75;
   const ringGray = style?.ringGray ?? null, ringFrom = style?.ringFrom ?? 0.72;
   const cx = xm * PX, cy = ym * PX, r = rm * PX;
+  if (style?.haloGray != null) {
+    const R = (style.haloTo ?? 1.25) * r, b = box(cx, cy, R);
+    for (let py = b.y0; py < b.y1; py++) {
+      for (let px = b.x0; px < b.x1; px++) {
+        const cov = cover(Math.hypot(px + 0.5 - cx, py + 0.5 - cy), R);
+        if (cov > 0) { const i = py * W + px; img[i] += (style.haloGray - img[i]) * cov; }
+      }
+    }
+  }
   const hx = cx - 0.35 * r, hy = cy - 0.35 * r, hr = 0.25 * r;
   const { x0, x1, y0, y1 } = box(cx, cy, r);
   for (let py = y0; py < y1; py++) {

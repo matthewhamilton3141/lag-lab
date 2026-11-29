@@ -448,4 +448,38 @@ On the moving camera, the 7B passed the mirror test for the first time. Identity
 
 But identity had nothing to fix. With it off, the fast side was on the twin for at most 12 of 1,800 frames, even with the appearance check off: the moving camera keeps the ball in the middle of its crop and the twin rarely comes close. This live scene can show identity doing harm and the mirror test stopping it. It can't show identity helping. That needs a twin the fast side follows (the bench's identical twin, or one that crosses the target's path), and a slow sensor that can tell them apart.
 
+## A twin that swaps places: identity helps, live
+
+So the twin now goes to the target. With `--twin-motion swap` (src/sim/decoy.js, in both perception-bench and split-brain) it roams, heads for the target, rides on top of it for 1 s (one blob to the local detector), and leaves straight on along the target's path while the target wanders off. When they part, the twin is where a constant-velocity filter expects the target, so a detector that takes the blob nearest the estimate has to guess. `'{"mode":"swap","offsetM":0,"roamMs":[12000,16000]}'` is the version used below: 12-16 s between passes, about 3 passes a minute.
+
+Two things had to change before the fast side was fooled at all:
+
+- **The mark.** With the thin white ring, the fast side kept the target on almost every pass (it followed the twin for more than 1 s on 3-5 of 70 passes, whatever the geometry). The ring makes the twin's dark disc smaller, so the merged blob's centroid leans toward the target (0.28 m from it against 0.36 m from the twin as they part), and the nearest blob after the split is the target. The mark meant for the VLM was steering the fast detector. The twin is now drawn with a white **halo** just outside the ball (`{"haloGray":225}`, out to 1.25 R): the dark disc is the target's own, so only something that sees the halo can tell them apart. Then the fast side followed the twin on 30-43 of 70 passes, about the coin flip you'd expect.
+- **The time between passes.** With a pass every 9 s, every mistake ends at the next pass anyway, and identity needs about two late answers after the split to switch, so identity off and on came out the same (136 vs 155 s >1 m off). With 12-16 s between passes, a detector that followed the twin stays on it.
+
+Bench, 10 seeds, honest simulated VLM, halo twin, time more than 1 m off:
+
+| Swap twin | No identity | Identity | + mirror test | + mirror test, no purity check |
+|---|---|---|---|---|
+| fixed camera, scenery + appearance | 249.7 s | **58.1 s** | 78.8 s | 69.6 s |
+| moving camera, everything on | 218.2 s | **79.4 s** | 132.3 s | 105.7 s |
+| fixed camera, no appearance check | 194.4 s | 136.8 s | 176.0 s | |
+| moving camera, no appearance check | 206.1 s | 123.2 s | 188.8 s | |
+
+Offline, the 7B sees the halo much better than the thin ring (the same 40 scenes as above, mirrored, the moving camera's crop at 2x): asked for "the all-black ball, not the one with a white rim" it picked the target 74 times and the twin 2, and the same ball in both views in 36 of 36 pairs (ring: 66 / 9, 31 of 36). On the fixed camera's whole frame it is much worse (58 / 11, 22 of 30), so the live runs use the moving camera.
+
+Live, Qwen2.5-VL-7B on the box, moving camera with everything on, descriptive query, halo swap twin, 5 seeds x 60 s (`data/recordings/vlm/swap7b/`; adaptive rmse in cm, and the local readings, of 1,800, within 0.4 m of the twin):
+
+| Live, swap twin | Seeds 1-5 | Local readings on the twin | VLM answers on target / twin |
+|---|---|---|---|
+| no identity | 241 / 7 / 379 / 277 / 307 | 3,750 | 108 / 14 |
+| identity | **144 / 6 / 81 / 74 / 204** | **1,536** | 117 / 9 |
+| identity + mirror test | 175 / 82 / 378 / 114 / 259 | 2,813 | 119 / 7 |
+
+This is the first live scene where identity has something to fix, and it fixes much of it. With identity off, the fast side spent 42% of its readings on the twin, while the VLM was right on 108 of 122 answers. Identity cut that by 59% and lowered the error on every seed. It doesn't remove the twin altogether: each swap costs a few seconds before two late answers (about 2 s each with the 7B) outvote it.
+
+The mirror test kept less than half of that gain (25% fewer readings on the twin, against 59%), and on seed 2 it made things worse (7 -> 82 cm). The 7B passed the test this time (the same ball in both views on 66 of 81 mirror tests, 81%), but identity was held back on 395-1,593 of 1,799 frames. Part of the reason is the purity check: in a swap, the VLM's corrections are votes for the track that is *not* leading, which is exactly what purity counts against. With purity off, the bench gets back part of the gap (132 -> 106 s on the moving camera). The rest is the skeptical start (three agreeing tests before any trust), which is paid again whenever the votes go quiet. Purity stays on by default: it is what caught the live streak of wrong answers above. The trade is now measured: the mirror test makes identity safe against a position-picking VLM (previous section) at the cost of much of its benefit against a fooled fast side when the VLM is right.
+
+`node scripts/perception-bench.mjs --stress twin --twin-motion '{"mode":"swap","offsetM":0,"roamMs":[12000,16000]}' --twin-style '{"haloGray":225}' --seeds 1,2,3,4,5,6,7,8,9,10 --patch '{"live":{"sceneryMap":true,"localAppearance":true,"localIdentity":true},"estimators":{"localCheck":null}}'` reproduces the fixed camera's identity row.
+
 Other clips: `node scripts/make-clip.mjs` renders the before/after clips of the simulated scene (`node scripts/sim-recordings.mjs` first, for the two simulated ones). `docs/prior-art.md` is a sourced brief on what these techniques are called in tracking, robotics and games. `docs/prior-art-identity.md` does the same for identity and the mirror test: the check itself is a known idea (LLM-judge position consistency, flip test-time augmentation), Qwen2.5-VL's side bias is documented, and what we found no precedent for is folding the mirror into frames already being sent and using the score to gate a slow sensor's identity votes.
