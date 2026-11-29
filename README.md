@@ -483,6 +483,30 @@ The mirror test kept less than half of that gain (25% fewer readings on the twin
 
 `node scripts/perception-bench.mjs --stress twin --twin-motion '{"mode":"swap","offsetM":0,"roamMs":[12000,16000]}' --twin-style '{"haloGray":225}' --seeds 1,2,3,4,5,6,7,8,9,10 --patch '{"live":{"sceneryMap":true,"localAppearance":true,"localIdentity":true},"estimators":{"localCheck":null}}'` reproduces the fixed camera's identity row.
 
+### Making the mirror test cheaper, and checking its thresholds on fresh seeds
+
+The mirror test's counts used to decay like the votes, by half every 30 s, so every quiet stretch sent trust back to the skeptical start. But whether a model picks by position is a property of the model and the query, not of the moment. With its own half-life (`mirrorHalfLifeMs`, now 120 s by default), the moving camera's honest swap row drops from 132.3 to 106.1 s >1 m off. The fixed camera barely moves (78.8 -> 77.4 s), and every position-picker row is unchanged, so it costs no safety. 600 s gives the same as 120 s. Turning the moving camera's hold-still off (`holdUntilIdentified`) makes every identity row worse (identity 79.4 -> 130.8 s), so the hold isn't the reason the mirror test costs more there.
+
+The thresholds (consistency 0.65, purity 0.7, a prior of 1 agreeing to 2 disagreeing) were chosen while looking at the runs they were judged on. So: a grid of 27 settings (consistency 0.55 / 0.65 / 0.75, purity 0 / 0.7 / 0.8, prior disagreements 1 / 2 / 3), tuned on seeds 1-10 of three fixed-camera scenes (the honest swap twin, the swap twin with a position-picker, the wandering ringed twin with a position-picker), scored by the total time >1 m off. The defaults came 5th (448 s); the best was 432 s. Then the defaults, the two best and the baselines on seeds 11-30, which none of this had seen (total s >1 m off over the three scenes, 20 seeds each):
+
+| Seeds 11-30 | No identity | Identity | Mirror test, defaults | Best two from tuning |
+|---|---|---|---|---|
+| fixed camera | 927 | 1,119 | 709 | 695 / 695 |
+| moving camera | 814 | 892 | 692 | 682 / 683 |
+
+Tuning bought 1-2%, well inside the seed-to-seed spread (a single seed ranges from 0 to over 50 s), so the defaults stay. Over a mix of an honest and a position-picking slow sensor, the mirror test is the best of the three on fresh seeds with either camera. Identity alone is best with the honest sensor (fixed: 124 s against 201) and worst with a position-picker on the ringed twin (581 s against 49).
+
+Live, the longer half-life matters more. Ten seeds each now (the same setup as the live table above; `data/recordings/vlm/swap7b/`, the `cam-v2` runs use the 120 s default):
+
+| Live, swap twin, 10 seeds | Local readings on the twin | Median adaptive rmse | VLM on target / twin |
+|---|---|---|---|
+| no identity | 9,211 (51% of frames) | 279 cm | 218 / 25 |
+| identity | **3,289 (18%)** | **145 cm** | 244 / 18 |
+| identity + mirror test, 30 s (5 seeds) | 2,813 of 9,000 (31%) | 175 cm | 119 / 7 |
+| identity + mirror test, 120 s | 4,364 (24%) | 174 cm | 243 / 14 |
+
+The mirror test now keeps 82% of identity's gain (it was 42%), and its consistency ended at 0.70-0.87 (it was 0.61-0.74). On seeds 1-5 alone, readings on the twin went from 2,813 to 2,291. Identity alone is still better with this VLM, which was right on 92% of its answers. What the gate buys is the position-picker case of the previous section.
+
 ## Obstacles: a safety-biased authority
 
 The same two late sensors, asked a different question: is the path ahead clear? `scripts/obstacle-bench.mjs` (rules in `src/sim/obstacles.js`) has a robot drive along a path at up to 1.5 m/s and brake whenever it believes an obstacle is within 1.5 m. Obstacles appear 1-10 m ahead, one every 4 s on average, and don't move. 40% stay 1-4 s (a person stepping in), the rest 6-15 s (a parked cart). The robot has no planner, so it can only wait. The sensors, picked loosely from the repo's profiles:

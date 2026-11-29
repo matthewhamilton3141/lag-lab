@@ -87,6 +87,10 @@ export const IDENTITY_DEFAULTS = {
   minPurity: 0.7,     // ... and this share of contested votes must go to the leading track
   priorAgree: 1,      // consistency = (agree + priorAgree) / (tests + priorAgree + priorDisagree):
   priorDisagree: 2,   //     sceptical, so trust takes 3 agreeing tests in a row (one agrees by chance often)
+  mirrorHalfLifeMs: 120000, // the mirror tests' and purity's counts decay by half in this long (null:
+                      //     halfLifeMs, 30 s). Whether a model picks by position is a property of the model and
+                      //     query, not of the moment: with 30 s, quiet stretches send trust back to the prior
+                      //     (bench, swap twin, moving camera: 132 -> 106 s >1 m off; position-picker unchanged).
 };
 
 /**
@@ -112,10 +116,12 @@ export function createIdentityTracker(opts = {}) {
     for (const tr of tracks) { tr.score = decay(tr.score, t - tr.scoreT); tr.scoreT = t; }
     for (const l of lost) { l.score = decay(l.score, t - l.scoreT); l.scoreT = t; }
     if (nv && mirror.t !== null) {
-      mirror.agree = decay(mirror.agree, t - mirror.t);
-      mirror.disagree = decay(mirror.disagree, t - mirror.t);
-      mirror.lead = decay(mirror.lead, t - mirror.t);
-      mirror.off = decay(mirror.off, t - mirror.t);
+      const dt = t - mirror.t;
+      const md = (x) => (dt > 0 ? x * 0.5 ** (dt / (o.mirrorHalfLifeMs ?? o.halfLifeMs)) : x);
+      mirror.agree = md(mirror.agree);
+      mirror.disagree = md(mirror.disagree);
+      mirror.lead = md(mirror.lead);
+      mirror.off = md(mirror.off);
     }
     if (nv) mirror.t = t;
   }
