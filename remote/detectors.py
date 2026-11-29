@@ -194,9 +194,19 @@ class QwenVL:
     robot side's minScore and alts still work). Its boxes are absolute pixels in the image
     the processor resized to (sides rounded to multiples of 28), scaled back here.
     dtype: fp16 / tf32 / fp32 map to bfloat16 / float32 / float32 weights.
+
+    It never says "not here": asked to locate something, it always writes a box. With
+    PRESENCE=<p> in the environment (off by default) it is first asked "Is there <query> in
+    the image? Answer yes or no." (one forward pass, no generation), and if P(yes) is below p
+    the answer is no boxes at all, which the robot side counts as "not in this frame"
+    (live.absentVotes, camera.search). last_p_yes holds the last P(yes) (None when off).
+    PRESENCE_QUERY=<text> asks about that instead of the request's query: a query that names
+    a difference ("not the one with a white rim") is a good "which one" question but a poor
+    presence question when only one of the two is in view.
     """
 
     PROMPT = "Locate {q} in the image and output its bbox coordinates in JSON format."
+    PRESENCE = "Is there {q} in the image? Answer yes or no."
 
     def __init__(self, model_id: str, dtype: str = "fp16", device: str | None = None, max_new_tokens: int = 96):
         import torch
@@ -212,6 +222,23 @@ class QwenVL:
             model_id, torch_dtype=wdtype, attn_implementation="sdpa").to(self.device).eval()
         self.max_new_tokens = max_new_tokens
         self.timing: dict[str, float] = {}
+        p = os.environ.get("PRESENCE")
+        self.presence_min = float(p) if p else None
+        self.presence_query = os.environ.get("PRESENCE_QUERY") or None
+        self.last_p_yes = None
+        tok = self.processor.tokenizer
+        first = lambda words: {tok.encode(w, add_special_tokens=False)[0] for w in words}
+        self._yes, self._no = first(("Yes", "yes", " Yes", " yes")), first(("No", "no", " No", " no"))
+
+    def _p_yes(self, img, query: str) -> float:
+        torch = self.torch
+        msgs = [{"role": "user", "content": [{"type": "image"}, {"type": "text", "text": self.PRESENCE.format(q=query)}]}]
+        text = self.processor.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True)
+        inputs = self.processor(text=[text], images=[img], return_tensors="pt").to(self.device)
+        with torch.inference_mode():
+            p = torch.softmax(self.model(**inputs).logits[0, -1].float(), -1)
+        py, pn = sum(p[i].item() for i in self._yes), sum(p[i].item() for i in self._no)
+        return py / (py + pn) if py + pn > 0 else 1.0
 
     def detect(self, gray: np.ndarray, query: str, threshold: float = 0.05, top_k: int = 10) -> list[dict]:
         import json
@@ -220,6 +247,12 @@ class QwenVL:
         torch = self.torch
         h, w = gray.shape[:2]
         t0 = time.perf_counter()
+        if self.presence_min is not None:
+            self.last_p_yes = self._p_yes(_to_rgb_pil(gray), self.presence_query or query)
+            if self.last_p_yes < self.presence_min:
+                self.timing = {"presenceMs": (time.perf_counter() - t0) * 1e3, "tokens": 0}
+                return []
+        tp = time.perf_counter()
         msgs = [{"role": "user", "content": [{"type": "image"}, {"type": "text", "text": self.PROMPT.format(q=query)}]}]
         text = self.processor.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True)
         inputs = self.processor(text=[text], images=[_to_rgb_pil(gray)], return_tensors="pt").to(self.device)
@@ -259,7 +292,8 @@ class QwenVL:
             dets.append({"cx": round((x0 + x1) / 2, 2), "cy": round((y0 + y1) / 2, 2),
                          "w": round(x1 - x0, 2), "h": round(y1 - y0, 2), "score": score, "label": query})
         t3 = time.perf_counter()
-        self.timing = {"preMs": (t1 - t0) * 1e3, "modelMs": (t2 - t1) * 1e3, "postMs": (t3 - t2) * 1e3,
+        self.timing = {**({"presenceMs": (tp - t0) * 1e3} if self.presence_min is not None else {}),
+                       "preMs": (t1 - tp) * 1e3, "modelMs": (t2 - t1) * 1e3, "postMs": (t3 - t2) * 1e3,
                        "tokens": int(new.shape[0])}
         return dets
 

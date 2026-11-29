@@ -46,6 +46,9 @@
     <li><a href="#package">The latency layer as a package</a></li>
     <li><a href="#camera">A moving camera</a></li>
     <li><a href="#twin">A live twin, and asking twice</a></li>
+    <li><a href="#swap">A twin that swaps places</a></li>
+    <li><a href="#checks">Checking a VLM: the usual ways, and “not here”</a></li>
+    <li><a href="#obstacles">Obstacles: a safety-biased authority</a></li>
     <li><a href="#try">Try this</a></li>
     <li><a href="#next">Next steps</a></li>
     <li><a href="#glossary">Glossary</a></li>
@@ -1465,10 +1468,141 @@ layer.push({ sensor: 'vlm', tCapture, x, y, sigma: 0.05 }, nowMs);             /
   <li><strong>Apparently new</strong> (no precedent in about 25 searches per researcher): folding the mirror into frames already being sent, and using the running score online to gate a slow sensor’s identity votes in a tracker. An engineering combination of known parts.</li>
   <li><strong>Not yet shown:</strong> the gate prevented harm live (ungated identity failed 5 of 10 runs with the 3B, 3 of 15 with the 7B) but never got to help; the bench’s 277 → 13 s is identity’s value, not the gate’s. The thresholds (0.65, 0.7, the 1-in-3 start) were tuned on the same runs, with 5 seeds per condition.</li>
 </ul>
-<p><strong>What this shows.</strong> Late answers carry identity only if the slow sensor really knows which one, and a fusion layer can’t take that on faith. Asking twice, once mirrored, checks for free for one common way of not knowing: picking by position. It turned identity from something that broke half the live runs into something that stays out of the way. Making it <em>help</em> live needs a scene where the fast detector really is fooled, and fresh seeds: both are in the <a href="#next">next steps</a>.</p>
+<p><strong>What this shows.</strong> Late answers carry identity only if the slow sensor really knows which one, and a fusion layer can’t take that on faith. Asking twice, once mirrored, checks for free for one common way of not knowing: picking by position. It turned identity from something that broke half the live runs into something that stays out of the way. Making it <em>help</em> live needs a scene where the fast detector really is fooled, and fresh seeds: that is <a href="#swap">section 18</a>.</p>
 
 <!-- 18 ----------------------------------------------------------------- -->
-<h2 id="try"><span class="n">18</span>Try this</h2>
+<h2 id="swap"><span class="n">18</span>A twin that swaps places</h2>
+
+<p>Section 17 ended with identity doing harm or nothing live, because the fast detector never followed the twin. So the twin now goes to the target. With <code>--twin-motion swap</code> (<code>src/sim/decoy.js</code>, in both the bench and <code>split-brain.mjs</code>) it roams, heads for the target, rides on top of it for 1 s, so the local detector sees one blob, and then leaves straight on along the target’s path while the target wanders off. When they part, the twin is exactly where a constant-velocity filter expects the target to be. A detector that takes the blob nearest its estimate has to guess. That is a <span class="term" data-term="swaptwin">swap</span>.</p>
+
+<h3>Two things had to change first</h3>
+<ul>
+  <li><strong>The mark.</strong> With section 17’s thin ring, the fast side kept the target on almost every pass. The ring makes the twin’s dark disc smaller, so the merged blob’s center leans toward the target, and the nearest blob after the split is the target. The mark meant for the VLM was steering the fast detector. The twin now gets a <span class="term" data-term="halo">halo</span> instead, a white band just <em>outside</em> the ball. The dark disc is the target’s own, so only something that sees the halo can tell them apart. The fast side then followed the twin on 30–43 of 70 passes, about the coin flip you’d expect.</li>
+  <li><strong>The time between passes.</strong> With a pass every 9 s, every mistake ended at the next pass anyway, and identity off and on came out the same. With 12–16 s between passes, a detector that followed the twin stays on it.</li>
+</ul>
+
+<h3>The bench, then live</h3>
+<p>Bench, 10 seeds, an honest simulated VLM, time more than 1 m off:</p>
+<div class="tablewrap"><table>
+  <thead><tr><th>Swap twin</th><th class="num">No identity</th><th class="num">Identity</th><th class="num">+ mirror test</th></tr></thead>
+  <tbody>
+    <tr><td>fixed camera, scenery + appearance</td><td class="num">249.7 s</td><td class="num"><strong>58.1 s</strong></td><td class="num">77.4 s</td></tr>
+    <tr><td>moving camera, everything on</td><td class="num">218.2 s</td><td class="num"><strong>79.4 s</strong></td><td class="num">106.1 s</td></tr>
+  </tbody>
+</table></div>
+<p>Offline, Qwen2.5-VL-7B sees the halo much better than the ring. On the moving camera’s crop at 2×, asked for “the all-black ball, not the one with a white rim”, it picked the target 74 times and the twin twice, and the same ball in both views in 36 of 36 pairs. On the fixed camera’s whole frame it does much worse (58 / 11), so the live runs use the moving camera. Live, the 7B on the GPU box, 10 seeds × 60 s:</p>
+<div class="tablewrap"><table>
+  <thead><tr><th>Live, swap twin, 10 seeds</th><th class="num">Local readings on the twin</th><th class="num">Median RMSE</th><th class="num">VLM on target / twin</th></tr></thead>
+  <tbody>
+    <tr><td>no identity</td><td class="num">9,211 (51%)</td><td class="num">279 cm</td><td class="num">218 / 25</td></tr>
+    <tr><td>identity</td><td class="num"><strong>3,289 (18%)</strong></td><td class="num"><strong>145 cm</strong></td><td class="num">244 / 18</td></tr>
+    <tr><td>identity + mirror test</td><td class="num">4,364 (24%)</td><td class="num">174 cm</td><td class="num">243 / 14</td></tr>
+  </tbody>
+</table></div>
+<p class="aside">Recordings in <code>data/recordings/vlm/swap7b/</code>. RMSE here is large because a run on the twin is meters off; it is the share on the twin that shows the effect.</p>
+<p>This is the first live scene where identity has something to fix, and it fixes most of it: readings on the twin fall from half the run to under a fifth, while the VLM is right on about 92% of its answers. It doesn’t remove the twin altogether. Each swap costs a few seconds before two late answers, about 2 s each, outvote it.</p>
+
+<h3>Making the mirror test cheaper</h3>
+<p>The mirror test first kept less than half of that gain. Its counts faded like the votes, by half every 30 s, so every quiet stretch sent trust back to the skeptical start of section 17. But whether a model picks by position is a property of the model and the query, not of the moment. With its own <span class="term" data-term="halflife">half-life</span>, 120 s (<code>mirrorHalfLifeMs</code>), it keeps 82% of identity’s gain live, consistency ends at 0.70–0.87, and in the bench every position-picker row stays the same, so this costs no safety.</p>
+<p>The rest of the gap is the purity check. In a swap, the VLM’s corrections are votes for the track that is <em>not</em> leading, which is exactly what purity counts against. Purity stays on: it is what caught section 17’s streak of wrong answers. The trade, now measured: the mirror test makes identity safe against a position-picking VLM at the cost of some of its benefit when the VLM is right.</p>
+
+<h3>Thresholds checked on seeds they never saw</h3>
+<p>The test’s thresholds (consistency 0.65, purity 0.7, the 1-in-3 start) were chosen while looking at the runs they were judged on. So: a grid of 27 settings, tuned on seeds 1–10 of three bench scenes (the honest swap twin, the swap twin with a position-picker, the wandering ringed twin with a position-picker), then the defaults, the best two and the baselines on <span class="term" data-term="heldout">held-out</span> seeds 11–30. Total time more than 1 m off over the three scenes:</p>
+<div class="tablewrap"><table>
+  <thead><tr><th>Seeds 11–30</th><th class="num">No identity</th><th class="num">Identity</th><th class="num">Mirror test, defaults</th><th class="num">Best two from tuning</th></tr></thead>
+  <tbody>
+    <tr><td>fixed camera</td><td class="num">927 s</td><td class="num">1,119 s</td><td class="num">709 s</td><td class="num">695 / 695 s</td></tr>
+    <tr><td>moving camera</td><td class="num">814 s</td><td class="num">892 s</td><td class="num">692 s</td><td class="num">682 / 683 s</td></tr>
+  </tbody>
+</table></div>
+<p>Tuning bought 1–2%, well inside the seed-to-seed spread, so the defaults stay. Over a mix of an honest and a position-picking slow sensor, the mirror test is the best of the three on fresh seeds with either camera.</p>
+
+<h3>The blind spot, on purpose</h3>
+<p>A slow sensor that is decisive, consistent under mirroring and <em>wrong</em> passes every check. To show it, the live 7B was asked for the wrong ball, “the black ball with a white rim”. It didn’t become reliably wrong. It became unreliable: the twin on 75 of 130 answers. The mirror test noticed (consistency 0.47–0.70) and held identity back on 483–1,571 of 1,799 frames. So the clean case is the bench’s, a simulated VLM that answers about the twin 90% of the time, the same in both views:</p>
+<div class="tablewrap"><table>
+  <thead><tr><th>Consistently wrong slow sensor</th><th class="num">No identity</th><th class="num">Identity</th><th class="num">+ mirror test</th></tr></thead>
+  <tbody>
+    <tr><td>fixed camera</td><td class="num"><strong>249.8 s</strong></td><td class="num">386.8 s</td><td class="num">321.6 s</td></tr>
+    <tr><td>moving camera</td><td class="num"><strong>197.0 s</strong></td><td class="num">329.7 s</td><td class="num">365.2 s</td></tr>
+  </tbody>
+</table></div>
+<div class="note">
+  <p><strong>Nothing that only looks at the slow sensor’s own answers can catch a sensor that is consistently wrong.</strong> That needs a third, independent opinion, or <span class="term" data-term="groundtruth">ground truth</span>.</p>
+</div>
+
+<!-- 19 ----------------------------------------------------------------- -->
+<h2 id="checks"><span class="n">19</span>Checking a VLM: the usual ways, and “not here”</h2>
+
+<p>The mirror test is one way to decide whether to believe a VLM. The field’s usual ways judge one answer at a time: the answer’s own token probability (free, it comes with the answer), several sampled answers and how often they agree (<span class="term" data-term="selfconsistency">self-consistency</span>), the same frame asked again mirrored (<span class="term" data-term="fliptta">flip test-time augmentation</span>), or a second model. <code>scripts/vlm-gates/</code> runs them all offline on the same 40 scenes per kind, with Qwen2.5-VL-7B and 3B, and scores each with an <span class="term" data-term="auroc">AUROC</span>: the chance that a right answer scores higher than a wrong one, where 0.5 is a coin.</p>
+<div class="tablewrap"><table>
+  <thead><tr><th>Model, query, scene</th><th class="num">Wrong</th><th class="num">Token prob. (free)</th><th class="num">4 samples (5×)</th><th class="num">Flip (2×)</th><th class="num">Other model</th><th class="num">Mirror consistency</th></tr></thead>
+  <tbody>
+    <tr><td>7B, plain, whole frame</td><td class="num">41%</td><td class="num">0.52</td><td class="num">0.62</td><td class="num">0.74</td><td class="num">0.66</td><td class="num">0.35</td></tr>
+    <tr><td>7B, plain, 2× crop</td><td class="num">22%</td><td class="num">0.58</td><td class="num">0.59</td><td class="num">0.63</td><td class="num">0.48</td><td class="num">0.75</td></tr>
+    <tr><td>7B, descriptive, whole frame</td><td class="num">16%</td><td class="num">0.66</td><td class="num">0.76</td><td class="num">0.90</td><td class="num">0.67</td><td class="num">0.68</td></tr>
+    <tr><td>7B, descriptive, 2× crop, halo</td><td class="num">2%</td><td class="num">0.97</td><td class="num">1.00</td><td class="num">0.49</td><td class="num">0.99</td><td class="num">0.97</td></tr>
+    <tr><td>3B, plain, 2× crop</td><td class="num">38%</td><td class="num">0.77</td><td class="num"></td><td class="num">0.59</td><td class="num">0.73</td><td class="num">0.45</td></tr>
+    <tr><td>3B, descriptive, whole frame</td><td class="num">31%</td><td class="num">0.57</td><td class="num"></td><td class="num">0.46</td><td class="num">0.81</td><td class="num">0.62</td></tr>
+  </tbody>
+</table></div>
+<p class="aside">Thin-ring twin unless it says halo. The halo row has a single wrong answer, so its AUROCs mean little.</p>
+<ul>
+  <li><strong>No per-answer check is good where it’s needed.</strong> Where the VLM is often wrong, every check lands between 0.46 and 0.90, and none wins across scenes. The free one, token probability, is near perfect only where errors are rare. Five times the compute (samples) buys 0.59–0.76.</li>
+  <li><strong>The stream-level number works.</strong> Mirror consistency, which the live mirror test gets for free from consecutive frames, falls as the error rate rises: a rank correlation of −0.98 over all 12 combinations. It answers a different question, whether to listen to this sensor at all, and that question has a good free answer where “is this answer right?” doesn’t.</li>
+</ul>
+
+<h3>“Not here”</h3>
+<p>Grounding almost never says no. With the target out of view and only the halo twin in the crop, the 7B drew a box on the twin for 39 of 40 frames with the plain query, and 15 of 40 with the descriptive one. So nothing-here answers, and the camera search they drive (section 16), never fired live. A yes/no question fixes that: “Is there {query} in the image? Answer yes or no.” It takes one forward pass, with P(yes) read from the first token: about 0.2 s, against 2 s for the box. This is a <span class="term" data-term="presencecheck">presence check</span>.</p>
+<div class="tablewrap"><table>
+  <thead><tr><th>P(yes) separates</th><th class="num">Target vs only the twin</th><th class="num">Target vs neither</th><th class="num">Right at 0.5: present / twin only / empty</th></tr></thead>
+  <tbody>
+    <tr><td>7B, descriptive</td><td class="num"><strong>0.97</strong></td><td class="num">1.00</td><td class="num">94% / 90% / 100%</td></tr>
+    <tr><td>7B, plain</td><td class="num">0.90</td><td class="num">1.00</td><td class="num">97% / 33% / 100%</td></tr>
+    <tr><td>3B, descriptive</td><td class="num">0.67</td><td class="num">0.65</td><td class="num">7% / 100% / 100%</td></tr>
+  </tbody>
+</table></div>
+<p>With the 7B and a query that names the difference, the question works here, where the twin is always beside the target. With the plain query it says yes to the twin, which is fair: the twin is a black ball. The 3B says no to almost everything. The server now asks first when <code>PRESENCE</code> is set, and answers “nothing” when P(yes) is lower.</p>
+<h3>Live, “not here” fired, and was mostly wrong</h3>
+<p>With the descriptive question at 0.5, absent votes and the camera search ran live for the first time: 6–52 “nothing here” answers per run, and up to 23 s of searching. But scored against the frame the VLM saw, <strong>120 of 146 had the target in view</strong>, and the fast side spent <em>more</em> time on the twin (2,973 readings against 2,291 on the same seeds without the question). A wrong “not here” sends the camera searching away from a target it had.</p>
+<p>The offline scenes had missed why: “present” there always meant both balls in view. With the target alone in the crop, the share answered yes:</p>
+<div class="tablewrap"><table>
+  <thead><tr><th>Presence question (7B)</th><th class="num">Target alone</th><th class="num">Target and twin</th><th class="num">Only the twin</th><th class="num">Neither</th></tr></thead>
+  <tbody>
+    <tr><td>“the all-black ball, not the one with a white rim”</td><td class="num">68%</td><td class="num">98%</td><td class="num">10%</td><td class="num">0%</td></tr>
+    <tr><td>“a black ball”</td><td class="num">98%</td><td class="num">98%</td><td class="num">50%</td><td class="num">0%</td></tr>
+  </tbody>
+</table></div>
+<p>With both balls in view the model can compare them. With one, “is this the one without the rim?” is the “which one” question again, with nothing to compare against. What does work is the plain question with a low bar: “a black ball” at P(yes) 0.3 said yes on every frame with the target and no on every empty one. Live it fired only 9 times in 5 runs and changed nothing measurable, because in this scene the moving camera almost always has a ball in view. So the presence check stays off by default, and the case it is for, a target that really leaves the view, is still to be run live.</p>
+<h3>On real frames</h3>
+<p>The repo’s real footage has no look-alike pair, so it can’t test identity, but it can test the checks for false alarms. On every 4th frame of the juggle clip (a soccer ball among bright shoes and floodlights) and the drift clip (a dark red car), the 7B’s box was on the object 100 times of 101. Its mirrored copy never disagreed with a right answer, so the mirror test raised no false alarms. Asked “Is there a soccer ball / a dark red car?”, it said yes on 97% of frames and no on all 39 half-frames without the object (AUROC 0.99 and 1.00). That is the easy case: nothing in these clips looks like the target.</p>
+
+<!-- 20 ----------------------------------------------------------------- -->
+<h2 id="obstacles"><span class="n">20</span>Obstacles: a safety-biased authority</h2>
+
+<p>The same two late sensors, asked a different question: is the path ahead clear? Here the two kinds of mistake don’t cost the same. A missed obstacle is a collision. A ghost is a needless stop. <code>scripts/obstacle-bench.mjs</code> has a robot drive along a path at up to 1.5 m/s and brake whenever it believes an obstacle is within 1.5 m. Obstacles appear 1–10 m ahead, one every 4 s on average, and stay 1–4 s (a person stepping in) or 6–15 s (a parked cart). The robot has no planner, so it can only wait.</p>
+<ul>
+  <li><strong>Fast</strong> (local): 30 Hz, 40 ms late. Never sees 20% of obstacles, misses 10% of frames, and sees ghosts.</li>
+  <li><strong>Remote</strong> (VLM-like): about once a second, 1.2 s late. Never sees 2%, misses 5% of answers, and puts a one-off phantom in 3%.</li>
+</ul>
+<p>The <span class="term" data-term="safetybias">safety-biased</span> rule: anything either sensor reports is believed until a <strong>newer</strong> measurement from a sensor <strong>trusted to see that spot</strong> rules it out. One remote “nothing there” captured after the report clears it, or 5 fast ones. Fast frames clear a remote report only if the fast sensor saw the same thing at the moment the remote did: a sensor that is blind to an obstacle can’t vouch for its absence. 50 seeds × 60 s:</p>
+<div class="tablewrap"><table>
+  <thead><tr><th>Rule</th><th class="num">Collisions</th><th class="num">False stops</th><th class="num">False-stop time</th><th class="num">Distance per run</th></tr></thead>
+  <tbody>
+    <tr><td>truth (for reference)</td><td class="num">0</td><td class="num">0</td><td class="num">0 s</td><td class="num">38.5 m</td></tr>
+    <tr><td>newest arrival (baseline)</td><td class="num">73</td><td class="num">9</td><td class="num">42 s</td><td class="num">45.1 m</td></tr>
+    <tr><td>remote only</td><td class="num">136</td><td class="num">97</td><td class="num">336 s</td><td class="num">44.5 m</td></tr>
+    <tr><td>either says obstacle (OR)</td><td class="num"><strong>27</strong></td><td class="num">77</td><td class="num">387 s</td><td class="num">34.2 m</td></tr>
+    <tr><td>safety-biased</td><td class="num">30</td><td class="num">73</td><td class="num"><strong>156 s</strong></td><td class="num"><strong>38.0 m</strong></td></tr>
+    <tr><td>safety-biased, only the remote clears</td><td class="num">21</td><td class="num">173</td><td class="num">591 s</td><td class="num">29.1 m</td></tr>
+  </tbody>
+</table></div>
+<p class="aside">A <span class="term" data-term="falsestop">false stop</span> is the robot halting with no real obstacle within 2 m.</p>
+<p>OR and the safety rule avoid collisions at about the same price, 1.5 false stops each. The difference is how long each stop lasts. OR keeps the remote’s last answer, 1–2 s old, after the fast sensor has watched the obstacle leave, so it waits 7.5 s per collision avoided. The safety rule lets the fast sensor withdraw what it saw leave: 2.7 s, and 38.0 m per run against 38.5 m for a robot that knows the truth. Who may clear matters most: letting the fast sensor clear <em>anything</em> gives back almost every collision (68).</p>
+<p>The trade depends on the sensors. With a fast sensor that is rarely blind (5%), the safety rule halves the collisions at 5.6 false stops each. With a fast, trusted remote (10 Hz, 250 ms late), plain OR is enough. The safety rule earns its place when the trusted sensor is slow, which is the case this whole project is about.</p>
+<p class="aside">Limits: a 1-D path, obstacles that don’t move, a robot that knows where it is, and sensor rates that are assumptions, not measurements. <code>node scripts/obstacle-bench.mjs</code> prints both tables in about 14 s.</p>
+
+<!-- 21 ----------------------------------------------------------------- -->
+<h2 id="try"><span class="n">21</span>Try this</h2>
 <p>Open the <a href="./index.html">playground</a>. The panel on the right has: <strong>Robot drives with</strong> (which strategy the main, solid robot uses) and <strong>Compare all</strong> (show every strategy’s estimate at once); <strong>Target → Motion</strong> (Wander, Figure eight, Zigzag, Follow pointer); a group for each sensor, <strong>Local model</strong> and <strong>Remote model</strong>, with an on/off switch and sliders for Rate, Latency, Jitter, Noise and Drop; <strong>Tuning</strong> (Interpolation delay, Rewind history, Filter agility, Outlier gate, Trust the remote model); and <strong>Live</strong>, for real detectors (section 9). Under the map are the speed buttons (0.25×, 1×, 4×) and the seed. The chart shows each strategy’s error as a 0.3 s trailing average; the table shows the raw error now and the RMSE over the last 10 s.</p>
 <ol class="try">
   <li><strong>See the lag.</strong> Slow down to 0.25× and watch a hollow remote result appear behind the target, travel, and fill in when it lands. The gap between the hollow dot and the target is the remote model’s lag, about half a meter.</li>
@@ -1479,24 +1613,23 @@ layer.push({ sensor: 'vlm', tCapture, x, y, sigma: 0.05 }, nowMs);             /
   <li><strong>Drown the local model in noise.</strong> Turn the Local model back on and raise its Noise to 1 m. Newest arrival flickers wildly (about 1.3 m RMSE), and Dead reckoning goes with it (about 1.1 m): its 250 ms line fit can’t average away that much noise. The Kalman filters stay calm, because a σ of 1 m earns very little trust (1² vs 0.05²: 400 times less than a remote result). Rewind &amp; replay stays around 35 cm.</li>
   <li><strong>Shrink the history window.</strong> Turn the Local model off, then in Tuning drag Rewind history down to 200 ms. Remote results take about 220 ms to arrive, so most are now older than the window and get thrown away: Rewind &amp; replay’s Dropped counter climbs and its error jumps from about 31 cm to about 80 cm. (With the Local model on, the same change barely matters, because the fast sensor carries the estimate.) Drag it back to 1500 ms. This is the max lag compensation window from section 5, made visible.</li>
   <li><strong>Feel it yourself.</strong> Set Motion to <em>Follow pointer</em> and drive the target with your mouse or finger. Flick it and stop dead: you can see which robots overshoot, which lag, and which settle.</li>
+  <li><strong>Turn the perception checks on.</strong> With a live local model running (section 9), the <em>Perception checks</em> switches under Tuning turn on what sections 13–17 built: <em>Scenery map</em>, <em>Appearance check</em>, <em>Identity from late answers</em> (needs the scenery map), <em>Mirror test</em> (needs identity and the live remote model) and <em>Moving camera</em>. They are off by default. A switch that can’t work yet is grayed out, and its note says what it needs.</li>
 </ol>
 
-<!-- 19 ----------------------------------------------------------------- -->
-<h2 id="next"><span class="n">19</span>Next steps</h2>
-<p>Most of what the earlier version of this list asked for is now built: closed-loop replay (the perception bench, section 13), a simulated twin that can be wrong (sections 14 and 17), a smarter local detector (the scenery map and appearance check, section 13), and rewinding the robot’s own pose (the moving camera, section 16). What is open now is mostly about identity, and about turning results into evidence.</p>
+<!-- 22 ----------------------------------------------------------------- -->
+<h2 id="next"><span class="n">22</span>Next steps</h2>
+<p>Everything on the previous version of this list is now built and measured: a live scene where identity has something to fix (section 18), the mirror test against the usual checks (section 19), thresholds tested on fresh seeds, the blind spot shown on purpose, a “not here” answer, playground switches, and a safety-biased authority (section 20). What is open now:</p>
 <ul>
-  <li><strong>A live scene where identity has something to fix.</strong> In every live twin run so far, the fast detector almost never followed the twin, so identity could only do harm or nothing (section 17). The next scene needs a twin the fast side <em>does</em> follow, for example one that crosses the target’s path or swaps places behind an occluder, with Qwen2.5-VL-7B as the slow sensor, since it is the first model that passed the mirror test live.</li>
-  <li><strong>Compare the mirror test with the obvious alternatives.</strong> Offline, on the recordings already made, gate each vote with: the model’s own token probabilities for its answer, a mirrored copy of the <em>same</em> frame (two queries, no scene change in between), several sampled answers, and agreement between the 3B and 7B models. Report how well each one flags wrong votes, and what each costs per answer. The prediction is that probabilities and sampling miss a model that is biased the same way every time; that has to be measured, not assumed.</li>
-  <li><strong>Pick the thresholds first, then test.</strong> The mirror test’s 0.65 and 0.7, and its skeptical start, were chosen while looking at the same runs they were judged on. Fix them on one set of seeds, test on fresh ones, use more than 5 seeds per condition, and report a range rather than a single number.</li>
-  <li><strong>Show the known limit on purpose.</strong> A slow sensor that is decisive, consistent under mirroring and wrong passes every check (section 17). Build that case deliberately, for example by asking for the ball <em>with</em> the white rim, so the limit is demonstrated rather than only stated.</li>
-  <li><strong>A slow sensor that can say “not here”.</strong> Qwen2.5-VL always returns a box, so “nothing in this frame” answers, and the camera search they drive (section 16), never fired live. A prompt or model that can answer “not in view” would let them work.</li>
-  <li><strong>Real objects, a real camera.</strong> The live twin is a rendered ball with a drawn ring, seen by a simulated camera. The same tests on footage of real, look-alike objects would show whether any of this carries over.</li>
-  <li><strong>Switches in the playground</strong> for the newer options (scenery map, identity, the mirror test, the moving camera), next to Outlier gate and Trust the remote model. Today they are config patches in the terminal.</li>
-  <li><strong>A safety-biased authority.</strong> Add obstacles and a rule for disagreements: when one sensor reports an obstacle and another doesn’t, assume it’s there until a newer, trusted measurement rules it out. Then measure the trade-off: how many false stops do you buy for each collision you avoid?</li>
+  <li><strong>Real look-alike objects.</strong> The checks have run on real frames (section 19), but the live twin is still a rendered ball with a drawn halo. Footage of two real, similar objects, one of them the target, with a reference track for each, would show whether identity and the mirror test carry over.</li>
+  <li><strong>“Not here” where it matters.</strong> The presence check works offline and on real frames but had nothing useful to do live, because the camera almost always had a ball in view (section 19). A scene where the target really leaves the view, behind an occluder or out of the camera’s reach, would test it, and the threshold and wording with it.</li>
+  <li><strong>A third opinion for the blind spot.</strong> A slow sensor that is consistently wrong can only be caught by an independent source. A second model, or a cheap per-object appearance model learned while identity is trusted, could be that third voice; the 3B and 7B disagree too often (section 19) to be it as they are.</li>
+  <li><strong>A purity check that understands swaps.</strong> In a swap, the VLM’s corrections count against it. Telling a correction (votes that move to a new track and stay) from flip-flopping would win back most of what the mirror test still costs with an honest VLM.</li>
+  <li><strong>Obstacles in 2-D, with a planner.</strong> The obstacle bench is a straight path where the robot can only wait. A planner that goes around, and obstacles that move, would change what a false stop costs.</li>
+  <li><strong>More seeds live.</strong> The live tables have 5–10 seeds per condition; the spread between seeds is still about as large as the differences between rules.</li>
 </ul>
 
-<!-- 20 ----------------------------------------------------------------- -->
-<h2 id="glossary"><span class="n">20</span>Glossary</h2>
+<!-- 23 ----------------------------------------------------------------- -->
+<h2 id="glossary"><span class="n">23</span>Glossary</h2>
 <dl class="gloss" id="glossary-list"></dl>
 <noscript><p>The glossary is generated by JavaScript.</p></noscript>
 

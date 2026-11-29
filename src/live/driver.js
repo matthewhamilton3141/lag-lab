@@ -121,6 +121,7 @@ export function createLiveDriver({
   renderCamera = defaultRenderCamera,
   detectLocal = defaultDetect,
   timeoutMs = 5000,
+  onAbsent = null, // (tCapture, inside(q)) for each absent vote: lets a harness score them
 } = {}) {
   if (!world) throw new Error('createLiveDriver needs a world');
   let cfg = readConfig();
@@ -348,6 +349,7 @@ export function createLiveDriver({
       }
     }
     id.absent(tCapture, inside);
+    onAbsent?.(tCapture, inside);
     absentCount++;
     if (cam) {
       const s = cam.search;

@@ -3,7 +3,7 @@
 #   ./run.sh           (re)start: stops a running copy first, waits until /health answers
 #   ./run.sh stop
 #   ./run.sh status
-# pid file and log live in ~/lag-lab-remote. Env (MODEL, DTYPE, SIZE, THRESHOLD) passes through.
+# pid file and log live in ~/lag-lab-remote. Env (MODEL, DTYPE, SIZE, THRESHOLD, PRESENCE, PRESENCE_QUERY) passes through.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -53,7 +53,7 @@ if command -v ss >/dev/null && ss -ltn 'sport = :8765' | grep -q 8765; then
 fi
 
 cd "$HERE"
-echo "=== start $(date -Is) MODEL=${MODEL:-default} DTYPE=${DTYPE:-default} SIZE=${SIZE:-default}" >> "$LOG"
+echo "=== start $(date -Is) MODEL=${MODEL:-default} DTYPE=${DTYPE:-default} SIZE=${SIZE:-default} PRESENCE=${PRESENCE:-off}" >> "$LOG"
 nohup "$PY" "$HERE/server.py" >> "$LOG" 2>&1 < /dev/null &
 echo $! > "$PIDFILE"
 echo "started pid $(cat "$PIDFILE"), log $LOG"

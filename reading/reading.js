@@ -106,6 +106,14 @@
     decisiveness: ["Decisiveness", "The share of contested identity votes that go to the track already in the lead. Identity is trusted only above 70%, which catches a sensor that flips back and forth."],
     positionconsistency: ["Position consistency", "The LLM-judge version of the mirror test: show two answers in both orders and check that the judge prefers the same one. How often it doesn’t is called the conflict rate."],
     fliptta: ["Flip test-time augmentation", "Running a vision model on an image and on its flipped copy and comparing the two outputs, mapped back. Disagreement is a sign the model is unsure or relying on position."],
+    swaptwin: ["Swap", "A look-alike that rides on top of the target for a moment and then leaves along the target’s own path. While they overlap, a detector sees one blob; when they part, it has to guess which one to follow."],
+    halo: ["Halo twin", "The live twin drawn with a white band just outside the ball. Its dark disc is the target’s own, so a dark-blob detector can’t tell them apart, but a VLM looking for the white rim can."],
+    heldout: ["Held-out seeds", "Runs kept aside while choosing settings and used only to test them afterwards. A setting that only looks good on the runs it was tuned on was fitted to their noise."],
+    auroc: ["AUROC", "Area under the ROC curve: the chance that a randomly chosen right answer gets a higher score than a randomly chosen wrong one. 1.0 separates them perfectly; 0.5 is a coin flip."],
+    selfconsistency: ["Self-consistency", "Asking a model the same question several times with some randomness and trusting the answer most of them agree on. It costs one full answer per sample."],
+    presencecheck: ["Presence check", "Asking the VLM a yes/no question, “Is there … in the image?”, before trusting its box. Grounding almost always draws a box somewhere; the yes/no answer can say “not here”."],
+    safetybias: ["Safety-biased authority", "A rule for disagreeing sensors where the costly mistake decides: an obstacle anyone reports is believed until a newer measurement from a sensor that could have seen it says it is gone."],
+    falsestop: ["False stop", "The robot halting when nothing real is in its way: a ghost detection, or an old report of something that already left."],
   };
 
   document.addEventListener('DOMContentLoaded', function () {

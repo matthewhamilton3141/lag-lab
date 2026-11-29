@@ -241,8 +241,10 @@ def create_app(detector=None, *, stale_ms: float = PROTOCOL["staleMs"], threshol
             infer_ms = (time.perf_counter() - t0) * 1e3
 
         _record(state, infer_ms, queue_ms, wait_ms)
+        p_yes = getattr(d, "last_p_yes", None)
         return {"id": fid, "t": ft, "model": d.name, "inferMs": round(infer_ms, 1),
-                "queueMs": round(queue_ms, 1), "waitMs": round(wait_ms, 1), "dets": dets}
+                "queueMs": round(queue_ms, 1), "waitMs": round(wait_ms, 1), "dets": dets,
+                **({"pYes": round(p_yes, 4)} if p_yes is not None else {})}
 
     app.state.lag_lab = state
     return app

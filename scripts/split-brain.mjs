@@ -117,10 +117,19 @@ export async function runSplitBrain({
   if (twin) {
     decoy = createDecoy(world.peek().config, seed, { ...(typeof twinMotion === 'string' ? { mode: twinMotion } : twinMotion), tickMs: TICK_MS });
     decoyNow = decoy.state();
-    twinStats = { onTwin: 0, onTarget: 0, slowOnTwin: 0, slowOnTarget: 0 };
+    twinStats = { onTwin: 0, onTarget: 0, slowOnTwin: 0, slowOnTarget: 0, absent: { targetInView: 0, twinOnly: 0, neither: 0 } };
   }
+  // "Nothing here" answers (absentVotes): was the target in the frame the VLM saw?
+  const onAbsent = twin ? (t, inside) => {
+    const tr = truthAt.get(t), d = decoyAt.get(t);
+    if (!tr) return;
+    const a = twinStats.absent;
+    if (inside(tr)) a.targetInView++;
+    else if (d && inside(d)) a.twinOnly++;
+    else a.neither++;
+  } : null;
   const extras = () => (decoyNow ? [{ kind: 'ball', ...twin, x: decoyNow.x, y: decoyNow.y }] : null);
-  const driver = createLiveDriver({ world, ...(twin ? {
+  const driver = createLiveDriver({ world, onAbsent, ...(twin ? {
     renderFrame: (o) => renderFrame({ ...o, extras: extras() }),
     renderCamera: (o) => renderCameraFrame({ ...o, extras: extras() }),
   } : {}) });
@@ -266,6 +275,8 @@ function print(opts, live, twin) {
     const w = live.twin;
     console.log(`\nTwin ${JSON.stringify(w.style)}, ${JSON.stringify(w.motion)}${w.decoy ? ` (${w.decoy.escorts} passes)` : ''}: readings within 0.4 m of the target / of the twin`);
     console.log(`  local ${w.onTarget} / ${w.onTwin}   VLM ${w.slowOnTarget} / ${w.slowOnTwin}`);
+    const a = w.absent;
+    if (a && a.targetInView + a.twinOnly + a.neither > 0) console.log(`  "nothing here" answers: target in view ${a.targetInView}, only the twin ${a.twinOnly}, neither ${a.neither}`);
   }
   if (live.maxBehindTicks > 5) console.log(`\n  note: the loop fell up to ${live.maxBehindTicks} ticks behind the wall clock`);
   const s = twin.slow;

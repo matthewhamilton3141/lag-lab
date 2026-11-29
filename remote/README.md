@@ -94,6 +94,8 @@ Settings (env vars, passed through by `run.sh`):
 | `DTYPE` | `fp16` | `fp16` (autocast), `tf32`, `fp32` |
 | `SIZE` | `384` | Grounding DINO short-edge resize; 384 is the frame's own height |
 | `THRESHOLD` | `0.05` | lowest score returned |
+| `PRESENCE` | off | Qwen only: first ask "Is there {query} in the image? Answer yes or no." (one forward pass, ~0.2 s on the 7B) and return no detections when P(yes) is below this (the README's live runs used `0.5` with the descriptive query, then `0.3` with `PRESENCE_QUERY`). The answer then carries `pYes`. |
+| `PRESENCE_QUERY` | the request's query | what the presence question asks about. A query that names a difference is a poor presence question when only one of the look-alikes is in view; `a black ball` with `PRESENCE=0.3` only says no when no ball is in view. |
 
 `run.sh` starts with `HF_HUB_OFFLINE=1`, so a model that `setup.sh` didn't download needs
 `HF_HUB_OFFLINE=0 MODEL=... ./run.sh` once.

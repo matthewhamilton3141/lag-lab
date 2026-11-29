@@ -507,6 +507,73 @@ Live, the longer half-life matters more. Ten seeds each now (the same setup as t
 
 The mirror test now keeps 82% of identity's gain (it was 42%), and its consistency ended at 0.70-0.87 (it was 0.61-0.74). On seeds 1-5 alone, readings on the twin went from 2,813 to 2,291. Identity alone is still better with this VLM, which was right on 92% of its answers. What the gate buys is the position-picker case of the previous section.
 
+### The blind spot, on purpose
+
+A slow sensor that is decisive, consistent under mirroring and wrong passes every check. To show it rather than only state it, the live 7B was asked for the wrong ball, "the black ball with a white rim" (the twin), on the same swap scene (`wrong-*` in `data/recordings/vlm/swap7b/`, 5 seeds). It didn't become reliably wrong. It became unreliable: the twin on 75 of 130 answers (58%) with identity off. The mirror test noticed: consistency 0.47-0.70, identity held back on 483-1,571 of 1,799 frames, readings on the twin 2,968 against 4,082 with identity off. Asked for the ringed ball by name, this model split its answers instead of committing to the wrong one, and a split is what the mirror test is built to catch.
+
+So the clean case is the bench's: a slow sensor that answers about the twin 90% of the time, the same in both views (`--twin-rate 0.9`, swap twin, 10 seeds, s >1 m off):
+
+| Consistently wrong slow sensor | No identity | Identity | + mirror test |
+|---|---|---|---|
+| fixed camera | 249.8 s | 386.8 s | 321.6 s |
+| moving camera | 197.0 s | 329.7 s | 365.2 s |
+
+Both identity rows are worse than no identity, with the mirror test or without it. Nothing that only looks at the slow sensor's answers can catch this: it needs a third, independent opinion, or ground truth.
+
+### The mirror test against the usual ways of checking a VLM
+
+The field's usual checks judge one answer at a time: the answer's own token probability, agreement among several sampled answers (self-consistency), the same frame asked again mirrored (flip test-time augmentation), or a second model (a small ensemble). `scripts/vlm-gates/` runs them all offline on the same 40 scenes per kind (Qwen2.5-VL-7B and 3B, bf16, greedy; 4 samples at temperature 0.7 for the 7B), and scores each by AUROC: the chance that a right answer scores higher than a wrong one (0.5 is a coin).
+
+| Model, query, scene | Wrong | Token prob. (free) | 4 samples (5x) | Flip (2x) | Other model | Mirror consistency |
+|---|---|---|---|---|---|---|
+| 7B, plain, whole frame, ring | 41% | 0.52 | 0.62 | 0.74 | 0.66 | 0.35 |
+| 7B, plain, 2x crop, ring | 22% | 0.58 | 0.59 | 0.63 | 0.48 | 0.75 |
+| 7B, descriptive, whole frame, ring | 16% | 0.66 | 0.76 | 0.90 | 0.67 | 0.68 |
+| 7B, descriptive, 2x crop, halo | 2% | 0.97 | 1.00 | 0.49 | 0.99 | 0.97 |
+| 3B, plain, 2x crop, ring | 38% | 0.77 | | 0.59 | 0.73 | 0.45 |
+| 3B, descriptive, whole frame, ring | 31% | 0.57 | | 0.46 | 0.81 | 0.62 |
+
+(All 12 cells: `python3 scripts/vlm-gates/analyze.py data/vlm-gates/*.jsonl`, which also prints the footage and wording tables below. Cells with 1-6 wrong answers give noisy AUROCs.)
+
+- **No per-answer check is good where it's needed.** On the scenes where the VLM is often wrong, every check sits between 0.46 and 0.90, and none wins across scenes. The token probability, the only free one, is near perfect only where errors are rare. Five times the compute (samples) buys 0.59-0.76 on the hard scenes.
+- **The stream-level number works.** Mirror consistency, which the live mirror test estimates for free from consecutive frames, falls as the error rate rises: Spearman -0.98 over the 12 cells (0.97 at 2% wrong, 0.35 at 41%). It answers a different question, whether to listen to the sensor at all, and that question has a good free answer where "is this answer right?" doesn't.
+- **On hard scenes the two views disagree more than chance would explain.** If each view were right on its own with probability p, they'd agree p² + (1 - p)² of the time: 0.52 for the 7B's plain whole frame, observed 0.35. The 3B with the plain query picked the right-hand ball on 75% of crop-ring answers, as before. On these scenes the 7B has no fixed side (43-55% left), but its mistakes still flip with the view: 11 of its 15 wrong answers there were right when mirrored.
+
+**"Not here."** Grounding almost never says no. With the target out of view and only the halo twin in the crop, the 7B drew a box on the twin for 39 of 40 frames (plain query) and 15 of 40 (descriptive). A yes/no question, "Is there {query} in the image?", is one forward pass, P(yes) read from the first token, 203 ms against 1,950 ms for grounding:
+
+| P(yes) separates | Target in view vs only the twin | vs neither ball | Right at 0.5: present / twin only / empty |
+|---|---|---|---|
+| 7B, descriptive | **0.97** | 1.00 | 94% / 90% / 100% |
+| 7B, plain | 0.90 | 1.00 | 97% / 33% / 100% |
+| 3B, descriptive | 0.67 | 0.65 | 7% / 100% / 100% |
+| 3B, plain | 0.79 | 0.87 | 65% / 88% / 93% |
+
+With the 7B and a query that names the difference, the question works on these scenes, where the target always has the twin beside it (live, that turned out to matter: below). With the plain query it says yes to the twin, which is fair: the twin is a black ball. The 3B says no to almost everything when asked the descriptive question. The server now asks it when `PRESENCE=<p>` is set (`remote/detectors.py`), returns no detections when P(yes) is below p, and reports `pYes` with each answer. The layer already counts a "nothing" answer as an absent vote (`absentVotes`), and the moving camera searches when the target is lost.
+
+**On real frames.** The repo's footage has no look-alike pair, so it can't test identity, but it can test the checks for false alarms. `scripts/vlm-gates/footage.py` runs the 7B on every 4th frame of the juggle clip (a soccer ball among bright shoes and floodlights) and the drift clip (a dark red car), scored against each clip's reference track:
+
+| Real footage, 7B | Box on the object | Mirrored copy disagreed, of the right answers | P(yes): whole frame vs the half without the object |
+|---|---|---|---|
+| juggle, "a soccer ball" | 71 of 72 | 0 of 71 | AUROC 0.99 (yes on 97%, no on 16 of 16) |
+| drift, "a dark red car" | 29 of 29 | 0 of 29 | AUROC 1.00 (yes on 97%, no on 23 of 23) |
+
+"The half without the object" is the other half of the same frame, stretched back to full size. On real scenes with one clear object, the mirror test raised no false alarms, and the presence question said no on every frame without the object. That is the easy case: nothing in these clips looks like the target.
+
+**Live, "not here" fired, and was mostly wrong.** The live swap scene with the descriptive query and `PRESENCE=0.5` (`pres-v2`, `pres-v3`: the same five seeds twice, `data/recordings/vlm/swap7b/`). For the first time, absent votes and the camera search ran live: 6-52 "nothing here" answers per run, and 2-23 s of searching. But split-brain now scores each one against the frame the VLM saw, and of 146 such answers in `pres-v3`, **120 had the target in view** (21 only the twin, 5 neither). The local readings on the twin went up, not down: 2,973 and 2,913 against 2,291 for the same seeds without the question (`cam-v2`).
+
+The offline scenes had missed why: "present" there always meant both balls in view. A new scene kind, the target alone in the crop (`alone` in `scenes.mjs`; `presq.py` tries four wordings), shows it. Share answered yes, 7B, 40 scenes each:
+
+| Presence question | Target alone | Target and twin | Only the twin | Neither |
+|---|---|---|---|---|
+| "the all-black ball, not the one with a white rim" | 68% | 98% | 10% | 0% |
+| "an all-black ball without a white rim" | 38% | 55% | 0% | 0% |
+| "a black ball" | 98% | 98% | 50% | 0% |
+| "a black ball with a white rim around it" | 90% | 100% | 100% | 32% |
+
+With both balls in view the model can compare them. With one, "is this the one without the rim?" is the "which one" question again with nothing to compare against, and no wording or threshold separates the target alone from the twin alone. What does work is the plain question with a low bar: "a black ball" at P(yes) 0.3 said yes on all 80 frames with the target in view and no on all 40 empty frames (and on 40% of twin-only frames). The server takes that as `PRESENCE=0.3 PRESENCE_QUERY="a black ball"`. Live (`pres-p3`), it fired 9 times in 5 runs (7 of them still with the target in view), and the twin readings were 2,717 against 2,291, inside the seed-to-seed spread (one seed alone ranges from 112 to 820).
+
+So the presence check stays off by default. In this scene the moving camera almost always has a ball in view, so "not here" has little to do, and a wrong "not here" sends the camera searching away from a target it had. The case it is for, a target that really leaves the view, hasn't been run live yet.
+
 ## Obstacles: a safety-biased authority
 
 The same two late sensors, asked a different question: is the path ahead clear? `scripts/obstacle-bench.mjs` (rules in `src/sim/obstacles.js`) has a robot drive along a path at up to 1.5 m/s and brake whenever it believes an obstacle is within 1.5 m. Obstacles appear 1-10 m ahead, one every 4 s on average, and don't move. 40% stay 1-4 s (a person stepping in), the rest 6-15 s (a parked cart). The robot has no planner, so it can only wait. The sensors, picked loosely from the repo's profiles:
