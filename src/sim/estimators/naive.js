@@ -11,7 +11,7 @@ export function createNaive() {
     },
     estimate() {
       if (!last) return null;
-      return { x: last.x, y: last.y, vx: 0, vy: 0, sigma: last.sigma };
+      return { x: last.x, y: last.y, vx: 0, vy: 0, sigma: last.sigma, ...(last.z != null ? { z: last.z, vz: 0 } : {}) };
     },
     // No filter: nothing to gate, recover, rule implausible, or associate (alts are ignored).
     stats: () => ({ rewinds: 0, replayed: 0, dropped: 0, gated: 0, recoveries: 0, implausible: 0, associated: 0 }),

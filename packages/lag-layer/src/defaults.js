@@ -38,6 +38,10 @@ export const LAYER_DEFAULTS = {
   // { window: 100 }. null = use each reading's own sigma. Only for a fast detector that checks
   // itself: with one that locks onto decoys it makes things worse.
   learnSigma: null,
+  // 3D only: a known downward acceleration (m/s^2) to predict with (0 = constant velocity),
+  // and with it a floor { z, restitution, roll } the target bounces on (null = none).
+  gravity: 0,
+  floor: null,
   // With no reading for this long (ms), stop extrapolating: the estimate stays where the
   // motion model put it maxCoastMs after the newest capture, with zero velocity, and only its
   // sigma keeps growing. For a target that can leave the sensors' view: without it, a lost

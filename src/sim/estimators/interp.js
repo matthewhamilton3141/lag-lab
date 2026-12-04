@@ -38,10 +38,11 @@ export function createInterp(getConfig) {
       const e = raw(nowMs);
       if (!e) return null;
       const vmax = getConfig().estimators.maxSpeedMps;
-      const v = Math.hypot(e.vx, e.vy);
+      const v = e.z != null ? Math.hypot(e.vx, e.vy, e.vz) : Math.hypot(e.vx, e.vy);
       if (vmax > 0 && v > vmax) {
         e.vx *= vmax / v;
         e.vy *= vmax / v;
+        if (e.z != null) e.vz *= vmax / v;
       }
       return e;
     },
@@ -77,6 +78,7 @@ export function createInterp(getConfig) {
       vx: v ? v.vx : 0,
       vy: v ? v.vy : 0,
       sigma: Math.max(a.sigma, b.sigma),
+      ...(a.z != null ? { z: a.z + (b.z - a.z) * u, vz: v ? v.vz : 0 } : {}),
     };
   }
 }
@@ -88,11 +90,11 @@ function cmp(a, b) {
 function slope(a, b) {
   const dt = (b.tCapture - a.tCapture) / 1000;
   if (dt < 0.005) return null;
-  return { vx: (b.x - a.x) / dt, vy: (b.y - a.y) / dt };
+  return { vx: (b.x - a.x) / dt, vy: (b.y - a.y) / dt, ...(a.z != null ? { vz: (b.z - a.z) / dt } : {}) };
 }
 
 function at(m, v) {
-  return { x: m.x, y: m.y, vx: v ? v.vx : 0, vy: v ? v.vy : 0, sigma: m.sigma };
+  return { x: m.x, y: m.y, vx: v ? v.vx : 0, vy: v ? v.vy : 0, sigma: m.sigma, ...(m.z != null ? { z: m.z, vz: v ? v.vz : 0 } : {}) };
 }
 
 /** Weighted (1/sigma^2) least-squares line through pts, evaluated at tq. */
@@ -112,5 +114,25 @@ function lineFit(pts, tq) {
   const vx = stt > 1e-12 ? stx / stt : 0;
   const vy = stt > 1e-12 ? sty / stt : 0;
   const d = (tq - tm) / 1000;
-  return { x: xm + vx * d, y: ym + vy * d, vx, vy, sigma: Math.sqrt(1 / sw) };
+  const out = { x: xm + vx * d, y: ym + vy * d, vx, vy, sigma: Math.sqrt(1 / sw) };
+  if (pts[0].z != null) {
+    const z = axisFit(pts, tm, (p) => p.z);
+    out.z = z.m + z.v * d;
+    out.vz = stt > 1e-12 ? z.v : 0;
+  }
+  return out;
+}
+
+/** One axis of the weighted line fit around tm: its weighted mean m and slope v (per s). */
+export function axisFit(pts, tm, get) {
+  let sw = 0, sz = 0;
+  for (const p of pts) { const w = 1 / Math.max(p.sigma, 1e-3) ** 2; sw += w; sz += w * get(p); }
+  const zm = sz / sw;
+  let stt = 0, stz = 0;
+  for (const p of pts) {
+    const w = 1 / Math.max(p.sigma, 1e-3) ** 2;
+    const dt = (p.tCapture - tm) / 1000;
+    stt += w * dt * dt; stz += w * dt * (get(p) - zm);
+  }
+  return { m: zm, v: stt > 1e-12 ? stz / stt : 0 };
 }

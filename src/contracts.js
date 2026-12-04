@@ -10,13 +10,18 @@ export const TICK_MS = 10;
 /** Default configuration. `createWorld(config)` deep-merges a patch over this. */
 export const DEFAULTS = {
   seed: 1,
-  world: { width: 20, height: 12 },
+  // dims 3: the target, the readings, the estimates and the robots get a z (height, 0 to
+  // depth). The cameras then sit at camera3d.pos and see depth much worse than direction
+  // (sensors.*.depthNoiseM at camera3d.rangeRefM; src/sim/sensors.js measure3d).
+  world: { width: 20, height: 12, dims: 2, depth: 6, camera3d: { pos: [10, -1, 4], rangeRefM: 8, cov: true } },
 
   // How the true target moves.
   //  'wander'  smooth random maneuvers (Ornstein-Uhlenbeck acceleration), bounces off walls
   //  'loop'    a figure-eight (Lissajous) at constant period
   //  'zigzag'  straight legs with sharp 90-120 degree turns every ~1.5 s (punishes extrapolation)
   //  'pointer' follows the mouse/finger position set with world.setPointer(), speed-limited
+  //  'throw'   3D only (world.dims 3): a ball thrown, falling under gravity, bouncing
+  //  (in 3D the others get a changing height too: src/sim/target3d.js)
   target: { motion: 'wander', speed: 2.5 },
 
   // Two cameras/detectors watching the target. Each measurement is captured at tCapture,
@@ -24,8 +29,8 @@ export const DEFAULTS = {
   // tCapture + latency. Because latency is sampled per message, a later capture can
   // arrive before an earlier one (out of order) when jitter is large relative to the period.
   sensors: {
-    fast: { label: 'Local model',  enabled: true, source: 'sim', rateHz: 30, latencyMs: 40,  jitterMs: 15, noiseM: 0.30, dropRate: 0.02 },
-    slow: { label: 'Remote model', enabled: true, source: 'sim', rateHz: 10, latencyMs: 220, jitterMs: 90, noiseM: 0.05, dropRate: 0.05 },
+    fast: { label: 'Local model',  enabled: true, source: 'sim', rateHz: 30, latencyMs: 40,  jitterMs: 15, noiseM: 0.30, dropRate: 0.02, depthNoiseM: 0.8 },
+    slow: { label: 'Remote model', enabled: true, source: 'sim', rateHz: 10, latencyMs: 220, jitterMs: 90, noiseM: 0.05, dropRate: 0.05, depthNoiseM: 0.25 },
   },
 
   // Each estimator drives its own robot so chase quality can be compared too.
@@ -167,6 +172,13 @@ export const DEFAULTS = {
     // own sigma, as before). e.g. { window: 100 }. Only with a fast detector that checks itself:
     // with one that locks onto decoys it makes things worse (kf.js, learnSigma).
     learnSigma: null,
+    // 3D only: a known downward acceleration (m/s^2) the Kalman filters predict with, for a
+    // target that falls when nothing holds it up (target.motion 'throw': 9.81). 0 = constant velocity.
+    gravity: 0,
+    // 3D only, with gravity: a floor at height z the target bounces on, keeping `restitution`
+    // of its vertical speed and `roll` of its horizontal speed (the 'throw' ball: z 0.11,
+    // restitution 0.6, roll 0.85). null = it can fall through.
+    floor: null,
     // maxCoastMs (opt-in): with no reading for this long, the estimate stops extrapolating:
     // it stays where the motion model put it maxCoastMs after the newest capture, with zero
     // velocity (sigma keeps growing). null = predict forward forever, as before.
@@ -213,7 +225,7 @@ export const ESTIMATORS = [
 export const ESTIMATOR_IDS = ESTIMATORS.map((e) => e.id);
 
 /**
- * @typedef {{t:number, x:number, y:number, vx:number, vy:number}} TruthState
+ * @typedef {{t:number, x:number, y:number, vx:number, vy:number, z?:number, vz?:number}} TruthState   (z, vz: 3D only)
  *
  * @typedef {Object} Measurement
  * @property {number} id         unique, increasing in capture order across all sensors
@@ -223,6 +235,8 @@ export const ESTIMATOR_IDS = ESTIMATORS.map((e) => e.id);
  * @property {number} x          measured position (truth at tCapture + noise)
  * @property {number} y
  * @property {number} sigma      the sensor's noiseM (1-sigma, meters) — estimators may use it
+ * @property {number} [z]        3D only (world.dims 3): measured height
+ * @property {number[][]} [cov]  3D only: the reading's 3x3 covariance (depth is worse than direction)
  * @property {{x:number, y:number, score:number}[]} [alts]  optional: other candidates from the
  *   same frame, best first, same sigma as the primary (estimators.associate). Simulated sensors
  *   never set it. world.inject passes it through, view().recent and recordings keep it.
@@ -235,6 +249,8 @@ export const ESTIMATOR_IDS = ESTIMATORS.map((e) => e.id);
  * @property {number} vx         0 if the estimator has no velocity
  * @property {number} vy
  * @property {number} sigma      rough 1-sigma position uncertainty in meters (0 if unknown)
+ * @property {number} [z]        3D only: height, and vz its rate
+ * @property {number} [vz]
  *
  * @typedef {Object} Estimator   created by createEstimator(id, config) in src/sim/estimators/index.js
  * @property {string} id

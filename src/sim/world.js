@@ -15,6 +15,7 @@
 import { TICK_MS, DEFAULTS, ESTIMATOR_IDS, mergeConfig } from '../contracts.js';
 import { streamFor } from './rng.js';
 import { createTarget } from './target.js';
+import { createTarget3d } from './target3d.js';
 import { createSensor } from './sensors.js';
 import { createEstimator } from './estimators/index.js';
 import { createRobot } from './robot.js';
@@ -40,7 +41,9 @@ export function createWorld(patch) {
     hold = false;
     goal = null;
     const seed = config.seed;
-    target = createTarget(getConfig, streamFor(seed, 'target'));
+    target = config.world.dims === 3
+      ? createTarget3d(getConfig, streamFor(seed, 'target'), streamFor(seed, 'target:z'))
+      : createTarget(getConfig, streamFor(seed, 'target'));
     ids = { value: 0 };
     sensors = SENSOR_NAMES.map((n) => createSensor(n, getConfig, streamFor(seed, `sensor:${n}`), ids));
     estimators = {};
@@ -74,7 +77,7 @@ export function createWorld(patch) {
     t += TICK_MS;
     target.step(TICK_MS, pointer);
     const truth = target.state();
-    trail.push({ t, x: truth.x, y: truth.y });
+    trail.push(truth.z != null ? { t, x: truth.x, y: truth.y, z: truth.z } : { t, x: truth.x, y: truth.y });
     while (trail.length && trail[0].t < t - TRAIL_MS) trail.shift();
 
     for (const s of sensors) {
@@ -118,7 +121,7 @@ export function createWorld(patch) {
     }
     if (winHead > 4096) { winQ = winQ.slice(winHead); winHead = 0; }
 
-    for (const l of taps) l.onStep?.(t, { x: truth.x, y: truth.y });
+    for (const l of taps) l.onStep?.(t, truth.z != null ? { x: truth.x, y: truth.y, z: truth.z } : { x: truth.x, y: truth.y });
 
     if (t % SERIES_EVERY_MS === 0) {
       series.t.push(t);
@@ -180,7 +183,8 @@ export function createWorld(patch) {
     setConfig(p) {
       const next = mergeConfig(config, p ?? {});
       const restart = next.seed !== config.seed || next.target.motion !== config.target.motion
-        || next.world.width !== config.world.width || next.world.height !== config.world.height;
+        || next.world.width !== config.world.width || next.world.height !== config.world.height
+        || next.world.dims !== config.world.dims || next.world.depth !== config.world.depth;
       config = next;
       if (restart) build();
     },
@@ -298,5 +302,5 @@ function defaultSigma(config, sensor) {
 }
 
 function dist(a, b) {
-  return Math.hypot(a.x - b.x, a.y - b.y);
+  return a.z != null && b.z != null ? Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z) : Math.hypot(a.x - b.x, a.y - b.y);
 }

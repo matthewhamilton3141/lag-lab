@@ -388,6 +388,42 @@ D['ladder-rewind'] = svg(680, 230, 'Rewind and replay: each result is applied at
     s);
 }
 
+// 19. Section 18: the swap twin ------------------------------------------------------------
+// Three moments: the twin rides on the target (one blob); they part, with the twin going on
+// where a constant-velocity filter expects the target; the fast side follows the twin until
+// late answers vote for the target again. Target: filled dot. Twin: filled dot with a halo.
+{
+  const twinAt = (x, y) => `<circle cx="${x}" cy="${y}" r="10" class="mu"/>` + dot(x, y, 6);
+  const trail = (pts) => `<polyline points="${pts.map((q) => q.join(',')).join(' ')}" class="mu dot"/>`;
+  let s = '';
+  // panel 1: escort
+  s += rect(14, 14, 212, 216, 'mu');
+  s += trail([[40, 190], [80, 170], [120, 150]]) + trail([[190, 50], [150, 100], [124, 144]]);
+  s += twinAt(120, 150) + text(120, 182, 'one blob for 1 s', 'middle', 'm s');
+  s += text(28, 36, '1. The twin rides on the target', 'start', 's');
+  s += text(40, 208, 'target', 'start', 'm s') + text(178, 50, 'twin', 'end', 'm s');
+  // panel 2: parting
+  s += rect(234, 14, 212, 216, 'mu');
+  s += trail([[250, 190], [290, 170], [320, 155]]);
+  s += path('M320,155 L410,110', 'mu', true) + path('M320,155 Q350,165 365,200', 'mu', true);
+  s += twinAt(404, 113) + dot(362, 196, 6);
+  s += `<circle cx="404" cy="113" r="17" class="ln dash"/>`;
+  s += text(248, 36, '2. They part', 'start', 's');
+  s += text(370, 64, 'the twin goes on where', 'middle', 'm s') + text(370, 77, 'the filter expects the target', 'middle', 'm s');
+  s += text(352, 220, 'the target turns', 'middle', 'm s');
+  // panel 3: fast side on the twin, late answers vote back
+  s += rect(454, 14, 212, 216, 'mu');
+  s += twinAt(600, 76) + ring(522, 178, 11) + dot(522, 178, 6);
+  s += rect(626, 116, 16, 16, 'fillbox') + arrow(630, 116, 610, 88);
+  s += text(634, 148, 'fast side', 'middle', 'm s');
+  s += path('M592,86 Q590,150 534,174', 'ln', true);
+  s += text(548, 118, 'identity', 'middle', 'm s') + text(548, 131, 'switches', 'middle', 'm s');
+  s += text(468, 36, '3. Late answers vote it back', 'start', 's');
+  s += text(468, 212, 'late answers: “that one”', 'start', 'm s');
+  D.swap = svg(680, 244, 'The swap twin in three moments: the twin rides on top of the target as one blob; they part, with the twin carrying on where a constant-velocity filter expects the target while the target turns away; the fast detector follows the twin until late answers about the target vote the estimate back',
+    s);
+}
+
 // Write ------------------------------------------------------------------------------
 let html = await readFile(file, 'utf8');
 let n = 0;

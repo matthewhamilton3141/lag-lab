@@ -63,6 +63,11 @@ export function createSensor(name, getConfig, rng, idCounter) {
       if (uDrop < sp.dropRate) return null;
 
       const latency = Math.max(0, Math.round(sp.latencyMs + sp.jitterMs * zLat));
+      if (truth.z != null) {
+        // 3D (world.dims 3): one more draw, after the 2D ones.
+        const zz = rng.normal();
+        return { id, sensor: name, tCapture: tMs, tArrive: tMs + latency, ...measure3d(truth, sp, getConfig().world, zx, zy, zz) };
+      }
       return {
         id,
         sensor: name,
@@ -73,5 +78,40 @@ export function createSensor(name, getConfig, rng, idCounter) {
         sigma: sp.noiseM,
       };
     },
+  };
+}
+
+/**
+ * A 3D reading from a camera at sensors.<name>.pos, or else world.camera3d.pos (default: the
+ * middle of the near wall, 4 m up). Across the line of sight it is as good as in 2D (noiseM on each of the two
+ * axes across the ray). Along it, depth is much worse and gets worse with distance, as it
+ * does for stereo or for depth from apparent size: depthNoiseM at rangeRefM, times
+ * (range / rangeRefM)^2. The reading carries its full covariance (cov, 3x3) and, as
+ * sigma, the RMS of the three axes, for the rules that use one number.
+ */
+export function measure3d(truth, sp, world, n1, n2, n3) {
+  const cam = sp.pos ?? world.camera3d?.pos ?? [world.width / 2, -1, 4]; // sensors.*.pos: a camera of its own
+  const ref = world.camera3d?.rangeRefM ?? 8;
+  let ux = truth.x - cam[0], uy = truth.y - cam[1], uz = truth.z - cam[2];
+  const range = Math.hypot(ux, uy, uz) || 1;
+  ux /= range; uy /= range; uz /= range;
+  // Two unit vectors across the ray.
+  let ax = -uy, ay = ux, az = 0;
+  let an = Math.hypot(ax, ay);
+  if (an < 1e-6) { ax = 1; ay = 0; an = 1; }
+  ax /= an; ay /= an;
+  const bx = uy * az - uz * ay, by = uz * ax - ux * az, bz = ux * ay - uy * ax;
+  const sl = sp.noiseM;
+  const sd = Math.max(sl, (sp.depthNoiseM ?? sl) * (range / ref) ** 2);
+  const u = [ux, uy, uz];
+  const cov = [0, 1, 2].map((i) => [0, 1, 2].map((j) => (i === j ? sl * sl : 0) + (sd * sd - sl * sl) * u[i] * u[j]));
+  return {
+    x: truth.x + sl * (n1 * ax + n2 * bx) + sd * n3 * ux,
+    y: truth.y + sl * (n1 * ay + n2 * by) + sd * n3 * uy,
+    z: truth.z + sl * (n1 * az + n2 * bz) + sd * n3 * uz,
+    sigma: Math.sqrt((2 * sl * sl + sd * sd) / 3),
+    // world.camera3d.cov false: send only sigma (round noise of the same RMS), to measure
+    // what knowing that depth is worse buys the filter.
+    ...(world.camera3d?.cov === false ? {} : { cov }),
   };
 }

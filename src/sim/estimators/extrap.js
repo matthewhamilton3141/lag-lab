@@ -12,6 +12,8 @@
 // projects with (and reports) is scaled down to the limit. Only the primary of a
 // measurement is used; m.alts (other detections) are ignored.
 
+import { axisFit } from './interp.js';
+
 const REGRESS_MS = 250;
 const MIN_SPAN_MS = 30;
 
@@ -30,13 +32,15 @@ export function createExtrap(getConfig) {
     estimate(nowMs) {
       if (buf.length === 0) return null;
       const newest = buf[buf.length - 1];
-      const f = fit(buf, newest.tCapture) ?? { x: newest.x, y: newest.y, vx: 0, vy: 0 };
+      const is3 = newest.z != null;
+      const f = fit(buf, newest.tCapture) ?? { x: newest.x, y: newest.y, vx: 0, vy: 0, ...(is3 ? { z: newest.z, vz: 0 } : {}) };
       const vmax = getConfig?.().estimators?.maxSpeedMps;
-      const v = Math.hypot(f.vx, f.vy);
+      const v = is3 ? Math.hypot(f.vx, f.vy, f.vz) : Math.hypot(f.vx, f.vy);
       if (vmax > 0 && v > vmax) {
         // Same direction, top speed. (0 = limit off.)
         f.vx *= vmax / v;
         f.vy *= vmax / v;
+        if (is3) f.vz *= vmax / v;
       }
       const age = Math.max(0, nowMs - newest.tCapture) / 1000;
       return {
@@ -45,6 +49,7 @@ export function createExtrap(getConfig) {
         vx: f.vx,
         vy: f.vy,
         sigma: newest.sigma,
+        ...(is3 ? { z: f.z + f.vz * age, vz: f.vz } : {}),
       };
     },
     // No filter: nothing to gate, recover, rule implausible, or associate (alts are ignored).
@@ -79,5 +84,11 @@ function fit(pts, tAt) {
   if (stt <= 1e-12) return null;
   const vx = stx / stt, vy = sty / stt;
   const d = (tAt - tm) / 1000;
-  return { x: xm + vx * d, y: ym + vy * d, vx, vy };
+  const out = { x: xm + vx * d, y: ym + vy * d, vx, vy };
+  if (pts[0].z != null) {
+    const z = axisFit(pts, tm, (p) => p.z);
+    out.z = z.m + z.v * d;
+    out.vz = z.v;
+  }
+  return out;
 }

@@ -5,6 +5,7 @@
 // ?remote=<url> prefill the live server URL;  ?live=remote|local|both start with those live models on
 import { ESTIMATOR_IDS, TICK_MS } from '../contracts.js';
 import { createWorldRenderer } from './draw-world.js';
+import { createWorld3dRenderer } from './draw-world3d.js';
 import { createChartRenderer } from './draw-chart.js';
 import { createTable } from './table.js';
 import { buildControls } from './controls.js';
@@ -30,11 +31,19 @@ async function boot() {
   setupTheme();
   const mod = await import('../sim/world.js');
   if (typeof mod.createWorld !== 'function') throw new Error('world.js has no createWorld export');
-  const world = mod.createWorld();
+  // ?dims=3&motion=throw&gravity: start in 3D (links from the reading page use these).
+  const start = {};
+  if (params.get('dims') === '3') start.world = { dims: 3 };
+  if (params.get('motion')) start.target = { motion: params.get('motion') };
+  if (start.target?.motion === 'throw') start.estimators = { maxSpeedMps: 12 };
+  if (params.has('gravity')) start.estimators = { ...start.estimators, gravity: 9.81, floor: { z: 0.11, restitution: 0.6, roll: 0.85 } };
+  const world = mod.createWorld(start);
   const at = Number(params.get('at'));
   if (!SMOKE && at > 0) world.advance(Math.min(at, 600000));
 
-  const worldR = createWorldRenderer($('world'));
+  const world2R = createWorldRenderer($('world'));
+  const world3R = createWorld3dRenderer($('world'));
+  const rendererFor = (v) => (v.config.world.dims === 3 ? world3R : world2R);
   const chartR = createChartRenderer($('chart'));
   const table = createTable($('table').querySelector('tbody'));
   buildKey();
@@ -54,7 +63,7 @@ async function boot() {
     world, controls,
     url: SMOKE_LIVE ? (remoteParam || 'http://localhost:8766') : remoteParam,
     remember: !SMOKE,
-    onModeChange: (on) => lockSpeed(on),
+    onModeChange: (on) => { lockSpeed(on); $('dims').disabled = on; },
   });
   await live.ready;
 
@@ -62,7 +71,7 @@ async function boot() {
   function render(force = false) {
     const view = world.view();
     const liveFlight = live.inFlight();
-    worldR.draw(view, { compare: ui.compare, liveInFlight: liveFlight });
+    rendererFor(view).draw(view, { compare: ui.compare, liveInFlight: liveFlight });
     chartR.draw(view);
     live.drawCamera();
     const now = performance.now();
@@ -109,13 +118,25 @@ async function boot() {
 
   // Pointer steering (only matters in 'pointer' motion; harmless otherwise)
   const canvas = $('world');
+  // In 3D, dragging turns the view (unless the target follows the pointer); double-click resets it.
+  let drag = null;
   const onPointer = (ev) => {
-    if (world.view().config.target.motion !== 'pointer') return;
+    const v = world.view();
+    if (v.config.target.motion !== 'pointer') {
+      if (v.config.world.dims === 3 && drag && ev.buttons) {
+        world3R.orbit(ev.clientX - drag.x, ev.clientY - drag.y);
+        drag = { x: ev.clientX, y: ev.clientY };
+        render(true);
+      }
+      return;
+    }
     const r = canvas.getBoundingClientRect();
-    world.setPointer(worldR.toMeters(ev.clientX - r.left, ev.clientY - r.top));
+    world.setPointer(rendererFor(v).toMeters(ev.clientX - r.left, ev.clientY - r.top));
   };
   canvas.addEventListener('pointermove', onPointer);
-  canvas.addEventListener('pointerdown', (ev) => { canvas.setPointerCapture?.(ev.pointerId); onPointer(ev); });
+  canvas.addEventListener('pointerdown', (ev) => { canvas.setPointerCapture?.(ev.pointerId); drag = { x: ev.clientX, y: ev.clientY }; onPointer(ev); });
+  canvas.addEventListener('pointerup', () => { drag = null; });
+  canvas.addEventListener('dblclick', () => { world3R.resetView(); render(true); });
   $('motion').addEventListener('change', (ev) => { if (ev.target.value !== 'pointer') world.setPointer(null); });
 
   window.addEventListener('resize', () => render(true));

@@ -1,5 +1,5 @@
 // Builds the control panel and binds every input to world.setConfig.
-import { ESTIMATORS } from '../contracts.js';
+import { ESTIMATORS, DEFAULTS } from '../contracts.js';
 import { swatch } from './style.js';
 import { PERCEPTION_SWITCHES, perceptionState, perceptionPatch, normalizePerception, perceptionAvailability } from './perception.js';
 
@@ -110,7 +110,47 @@ export function buildControls({ world, getConfig, onActive, onCompare, onRestart
   };
   motion.value = cfg.target.motion;
   applyMotion(cfg.target.motion);
-  motion.addEventListener('change', () => { world.setConfig({ target: { motion: motion.value } }); applyMotion(motion.value); onRestart(); });
+  motion.addEventListener('change', () => {
+    // The thrown ball falls at up to ~9 m/s: lift the 2D world's 6 m/s speed limit for it.
+    const was = getConfig().target.motion;
+    const lim = motion.value === 'throw' ? { estimators: { maxSpeedMps: 12 } } : was === 'throw' ? { estimators: { maxSpeedMps: DEFAULTS.estimators.maxSpeedMps } } : {};
+    world.setConfig({ target: { motion: motion.value }, ...lim });
+    applyMotion(motion.value); onRestart();
+  });
+
+  // 2D or 3D (config.world.dims). 3D-only parts: the thrown ball, the gravity switch.
+  const dims = document.getElementById('dims');
+  const gravityRow = document.getElementById('gravity-row');
+  const gravity = document.getElementById('gravity');
+  const throwOpt = motion.querySelector('option[value="throw"]');
+  const FLOOR = { z: 0.11, restitution: 0.6, roll: 0.85 };
+  const applyDims = (d) => {
+    dims.value = String(d);
+    gravityRow.hidden = d !== 3;
+    document.getElementById('dims-note').hidden = d !== 3;
+    throwOpt.disabled = d !== 3;
+    const liveGroup = document.getElementById('live');
+    if (liveGroup) liveGroup.hidden = d === 3;
+  };
+  applyDims(cfg.world.dims);
+  gravity.checked = cfg.estimators.gravity > 0;
+  dims.addEventListener('change', () => {
+    const d = Number(dims.value);
+    const p = { world: { dims: d } };
+    if (d !== 3 && getConfig().target.motion === 'throw') {
+      Object.assign(p, { target: { motion: 'wander' }, estimators: { maxSpeedMps: DEFAULTS.estimators.maxSpeedMps } });
+      motion.value = 'wander'; applyMotion('wander');
+    }
+    world.setConfig(p);
+    applyDims(d); onRestart();
+  });
+  gravity.addEventListener('change', () => {
+    // A filter reads gravity when it starts, so start the run again with it.
+    world.setConfig({ estimators: gravity.checked ? { gravity: 9.81, floor: FLOOR } : { gravity: 0, floor: null } });
+    world.reset();
+    onRestart();
+  });
+  syncers.push((c) => { applyDims(c.world.dims); gravity.checked = c.estimators.gravity > 0; });
   const speed = slider({
     label: 'Speed', min: 0.5, max: 6, step: 0.1, value: cfg.target.speed, fmt: (v) => `${v.toFixed(1)} m/s`,
     onInput: (v) => world.setConfig({ target: { speed: v } }),

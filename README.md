@@ -37,7 +37,7 @@ There are no dependencies. Node 20 or newer is enough.
 
 ```
 src/contracts.js        shared config, estimator list, WorldView shape (the contract)
-src/sim/                deterministic sim: rng, target, sensors, robot, world, bench
+src/sim/                deterministic sim: rng, target (and target3d), sensors, robot, world, bench
 src/sim/estimators/     the seven strategies (rewind, adaptive, delayed and the Kalman filter
                         are re-exported from packages/lag-layer)
 packages/lag-layer/     the latency layer as a dependency-free package: estimators, identity,
@@ -615,5 +615,56 @@ The safety-biased rule: anything either sensor reports is believed until a **new
 The trade depends on how often the fast sensor is blind. With `--patch '{"sensors":{"fast":{"blindRate":0.05}}}'` newest arrival collides 18 times and the safety rule 9, at 5.6 false stops (8.3 s) per collision avoided. With `blindRate` 0 it is 1 against 0, at 41 false stops. With a fast remote (Grounding DINO-like: 10 Hz, 250 ms) OR and the safety rule both collide twice, and OR has fewer false stops (18 against 41, same time). So with a trusted sensor that answers in time, plain OR is enough. The safety rule earns its place when the trusted sensor is slow.
 
 Limits: a 1-D path, obstacles that don't move, a robot that knows its own position exactly, and per-frame errors drawn independently (blindness is per obstacle). A collision removes the obstacle so the run can go on; a real one would be over. "Trusted to see that spot" is judged by position and time, not identity, which is where those 4 collisions come from. The sensor rates are assumptions, not measurements of real obstacle detection. `node scripts/obstacle-bench.mjs` prints both tables (about 14 s on one core). `--patch` changes any parameter, and `--seeds` / `--seconds` the run size.
+
+## Three dimensions
+
+Everything above happens on a floor seen from above. With `world.dims: 3` (or the playground's World switch, or `node scripts/bench.mjs <motion> --3d`) the target flies, and readings, estimates and robots get a height `z` (0 to `world.depth`, 6 m). 2D stays the default and is bit-identical to before: the same numbers from `npm run bench`, the replay A/B over the 30 recordings, and the perception bench.
+
+What changes:
+
+- **The target** (`src/sim/target3d.js`). wander, loop and zigzag keep their 2D path in x and y, draw for draw, and add a height that changes on its own (a drone). A new motion, `throw`, is a ball thrown, falling under gravity and bouncing on the floor, then thrown again once it has settled.
+- **The cameras** (`measure3d` in `src/sim/sensors.js`) sit at the middle of the near wall, 4 m up (`world.camera3d.pos`, or `sensors.<name>.pos` for a camera of its own). Across the line of sight a reading is as good as in 2D. Along it, depth is much worse, and gets worse with distance, as it does for stereo or for depth from apparent size: `depthNoiseM` (0.8 m local, 0.25 m remote) at 8 m, times (range / 8 m)². Each reading carries its full 3x3 covariance (`m.cov`).
+- **The filter** (`packages/lag-layer/src/kf.js`) is 3D when its first reading has a `z`: state [x, y, z, vx, vy, vz], each reading weighted by its own covariance. The gate keeps the same false-rejection rate (chi-square 99%: 9.21 with 2 dof becomes 11.34 with 3). Every estimator and the robot (now a drone) work in 3D. `test/sim3d.test.js` checks the noise model, that rewind is still order-independent, that a 3D filter with round noise gives the 2D filter's x and y, and the results below.
+
+The ladder holds. Estimate rmse in cm, 5 seeds x 60 s:
+
+| | Newest | Interpolate | Dead reckoning | Filter on arrival | Rewind | Delayed | Adaptive |
+|---|---|---|---|---|---|---|---|
+| 2D wander | 48.5 | 74.4 | 33.4 | 45.8 | 25.4 | 45.4 | **24.6** |
+| 3D wander | 118.7 | 87.2 | 93.3 | 60.0 | 49.8 | 77.1 | **47.3** |
+| 3D loop | 125.8 | 99.5 | 96.9 | 66.8 | 49.3 | 72.1 | **47.1** |
+| 3D zigzag | 105.9 | 81.5 | 84.3 | 57.0 | 48.2 | 80.0 | **45.6** |
+| 3D throw | 124.9 | 123.3 | 103.0 | 99.9 | 71.5 | 145.7 | **69.8** |
+
+Rewind & replay and adaptive predict stay best everywhere, and the same order holds below them. The errors roughly double, and almost all of that is depth: with depth as good as direction, 3D wander gives rewind 33.8 cm.
+
+**Knowing which way the camera is unsure.** Rewind on 3D wander:
+
+| Cameras | With each reading's covariance | Round noise of the same size |
+|---|---|---|
+| both at the near wall | 49.8 cm | 55.7 cm |
+| the local one moved to the side wall | **37.7 cm** | 59.7 cm |
+
+From two viewpoints, one camera's bad axis is the other's good one. A filter that knows that (the covariance) gets a third better. One that treats noise as round does worse than with a single viewpoint, because it lets the side camera's depth errors in at full weight. Newest arrival gets worse too (231.7 cm), because it just takes the latest reading, depth error and all.
+
+**A ball under gravity.** A constant-velocity predictor is wrong by g the whole time the ball is in the air. `estimators.gravity` (m/s²) lets the Kalman filters predict a fall, and `estimators.floor` ({ z, restitution, roll }) a bounce. With only the remote camera, so every prediction spans its 220 ms lag, and nearly perfect readings to isolate the prediction (rewind rmse):
+
+| Prediction | In flight | Within 0.5 s of a bounce or throw | All |
+|---|---|---|---|
+| constant velocity | 51.9 cm | 109.1 cm | 88.8 cm |
+| gravity | **18.9 cm** | 137.6 cm | 104.0 cm |
+| gravity and the floor | **17.7 cm** | **63.4 cm** | **49.0 cm** |
+| same, restitution guessed 0.8 (true 0.6) | 17.7 cm | 65.2 cm | 50.3 cm |
+
+Gravity alone is worse overall. In the air it cuts the error by almost two thirds, but more than half the time the ball is near a bounce, and then gravity predicts it falling through the floor. Knowing where the floor is fixes that, and the guess at how bouncy it is barely matters. With both cameras and normal noise (`--patch '{"estimators":{"localCheck":null,"gravity":9.81,"floor":{"z":0.11,"restitution":0.6,"roll":0.85}}}'`), rewind goes 70.7 -> 53.6 cm and the delayed horizon 145.9 -> 97.7. What stays hard is the throw itself: nothing in the readings says when someone will pick the ball up again.
+
+Two things found on the way:
+
+- **The speed limit is a 2D-world fact.** The thrown ball falls at up to about 9 m/s, and the 6 m/s limit clipped every falling velocity, which made gravity look useless (64 -> 88 cm) until it was raised. `bench.mjs throw` and the playground now use 12 m/s for the throw.
+- **The local cross-check (`localCheck`) needs real noise.** It compares the local reading with the GPU's at the same moment and mutes the local camera when they disagree by more than a few of their sigmas. With near-perfect sensors (1 mm) that is under a centimeter, so on the throw it muted good readings (rewind 10.8 cm without it, 73.5 with it). With the default noise it is neutral in 3D (49.8 vs 49.5 cm).
+
+In the playground, pick World "3D: it flies". Drag the map to turn it, and double-click to reset the view. Each object has a shadow on the floor and a dotted line down to it, which is how height reads in a flat picture. The readings visibly stretch along the camera's line of sight. "Thrown ball" and "Filters know gravity and the floor" appear in 3D. `/?dims=3&motion=throw&gravity` opens straight into it.
+
+Not in 3D yet: the live side (rendered camera frames, the real detectors and VLM, the scenery map, identity, the moving camera), the perception bench and the obstacle bench. They work on 2D pictures of a floor, and stay 2D.
 
 Other clips: `node scripts/make-clip.mjs` renders the before/after clips of the simulated scene (`node scripts/sim-recordings.mjs` first, for the two simulated ones). `docs/prior-art.md` is a sourced brief on what these techniques are called in tracking, robotics and games. `docs/prior-art-identity.md` does the same for identity and the mirror test: the check itself is a known idea (LLM-judge position consistency, flip test-time augmentation), Qwen2.5-VL's side bias is documented, and what we found no precedent for is folding the mirror into frames already being sent and using the score to gate a slow sensor's identity votes.

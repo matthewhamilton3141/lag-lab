@@ -27,6 +27,7 @@ What it is not: a general sensor-fusion stack (use robot_localization, PX4's EKF
 - **The authority wins by persistence.** The slow sensor (`authority`) is gated like any sensor, so one wrong answer can't wreck the estimate. After 3 rejected answers in a row, the filter resets onto it. A speed limit means an answer that would need the target to teleport doesn't count.
 - **Identity from late answers** (`identity`). The fast detector hands over *every* candidate it sees. The layer tracks each one, and each slow answer votes for the track that was where the answer says, *at the answer's capture time*. The most-voted track is the target. This is what tells the target from an identical-looking decoy: the slow sensor knows *which* object it means, and the fast one knows *where* it is now.
 - **Optional:** a cross-check of the fast sensor against the slow one (`localCheck`), and learning the fast sensor's noise online (`learnSigma`).
+- **3D.** Give readings a `z` and the filter tracks [x, y, z] (the first reading decides). A reading may carry its 3x3 covariance `cov`, for a camera that is much less sure of depth than of direction; the filter then weighs each axis by it. For a falling target, `gravity` (m/s²) and `floor` ({ z, restitution, roll }) let it predict a fall and a bounce. The estimate then has `z` and `vz` too. Not in 3D: `candidates()` and identity.
 
 ## Which options to use
 

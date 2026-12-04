@@ -114,6 +114,8 @@
     presencecheck: ["Presence check", "Asking the VLM a yes/no question, “Is there … in the image?”, before trusting its box. Grounding almost always draws a box somewhere; the yes/no answer can say “not here”."],
     safetybias: ["Safety-biased authority", "A rule for disagreeing sensors where the costly mistake decides: an obstacle anyone reports is believed until a newer measurement from a sensor that could have seen it says it is gone."],
     falsestop: ["False stop", "The robot halting when nothing real is in its way: a ghost detection, or an old report of something that already left."],
+    covariance: ["Covariance", "How unsure a reading is in each direction, and how those directions go together. A 3D camera reading is a stretched blob: sure across the line of sight, unsure along it. The Kalman filter weighs each direction by it."],
+    restitution: ["Restitution", "How much of its speed a ball keeps when it bounces. 0.6 means it leaves the floor at 60% of the speed it hit it with."],
   };
 
   document.addEventListener('DOMContentLoaded', function () {

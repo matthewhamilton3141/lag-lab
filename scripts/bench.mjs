@@ -1,14 +1,28 @@
 // npm run bench — score every estimator on identical data, then sweep the remote
-// model's latency. Optional: node scripts/bench.mjs [motion]   (wander|loop|zigzag)
+// model's latency. Optional: node scripts/bench.mjs [motion] [--3d] [--patch '{json}']
+//   motion  wander|loop|zigzag (2D and 3D), throw (3D only: a ball under gravity)
+//   --3d    world.dims 3: the target flies, readings and estimates have a height, and the
+//           cameras see depth worse than direction (src/sim/sensors.js measure3d)
 // "gated" is how many measurements a filter rejected as outliers (all 5 seeds together).
 // "recov" is how many times a filter gave up on its own picture and reset onto the
 // remote model (the authority), because the remote model disagreed 3 times in a row.
 import { runBench, runSweep } from '../src/sim/bench.js';
 import { ESTIMATORS } from '../src/contracts.js';
 
-const motion = process.argv[2];
-const config = motion ? { target: { motion } } : {};
-const label = motion ?? 'defaults (wander)';
+import { mergeConfig } from '../src/contracts.js';
+
+const args = process.argv.slice(2);
+const flag = (n) => args.includes(n);
+const pi = args.indexOf('--patch');
+const patch = pi >= 0 ? JSON.parse(args[pi + 1]) : {};
+const motion = args.find((a, i) => !a.startsWith('--') && args[i - 1] !== '--patch');
+const is3d = flag('--3d') || motion === 'throw';
+let config = motion ? { target: { motion } } : {};
+if (is3d) config = mergeConfig(config, { world: { dims: 3 } });
+// The thrown ball falls at up to ~9 m/s: the 2D world's 6 m/s speed limit would clip it.
+if (motion === 'throw') config = mergeConfig(config, { estimators: { maxSpeedMps: 12 } });
+config = mergeConfig(config, patch);
+const label = `${motion ?? 'defaults (wander)'}${is3d ? ', 3D' : ''}${pi >= 0 ? `, patch ${JSON.stringify(patch)}` : ''}`;
 
 const pad = (s, n) => String(s).padEnd(n);
 const lpad = (s, n) => String(s).padStart(n);

@@ -68,15 +68,25 @@
       <div class="group" id="target-group">
         <h2>Target</h2>
         <div class="field">
+          <span class="lbl"><span>World</span></span>
+          <select id="dims">
+            <option value="2">2D, seen from above</option>
+            <option value="3">3D: it flies</option>
+          </select>
+        </div>
+        <div class="field">
           <span class="lbl"><span>Motion</span></span>
           <select id="motion">
             <option value="wander">Wander</option>
             <option value="loop">Figure eight</option>
             <option value="zigzag">Zigzag</option>
             <option value="pointer">Follow pointer</option>
+            <option value="throw">Thrown ball (3D)</option>
           </select>
         </div>
         <p class="note" id="pointer-note" hidden>Move or drag on the map to steer the target.</p>
+        <label class="check" id="gravity-row" hidden><input type="checkbox" id="gravity"> Filters know gravity and the floor</label>
+        <p class="note" id="dims-note" hidden>In 3D the cameras see depth much worse than direction. The live models work in 2D only.</p>
       </div>
 
       <div class="group" id="live"></div>

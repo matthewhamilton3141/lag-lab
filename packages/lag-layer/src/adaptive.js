@@ -69,6 +69,20 @@ export function createAdaptive(getConfig) {
       if (!s?.ready || s.authMisses > 0) continue; // a filter the GPU is disputing
       const dt = (tj - s.t) / 1000;
       if (!(dt > 0)) continue;
+      if (s.D === 3) {
+        // 3D: the same sums over three axes (state [x, y, z, vx, vy, vz]).
+        const P = s.P;
+        let ppos = 0, rdj = 0, ddj = 0;
+        for (let a = 0; a < 3; a++) {
+          // (the prediction's own step: velocity x dt, and on z the fall under estimators.gravity)
+          const d = s.s[a + 3] * dt - (a === 2 ? ((s.g || 0) * dt * dt) / 2 : 0), r = [ej.m.x, ej.m.y, ej.m.z][a] - s.s[a];
+          rdj += r * d; ddj += d * d;
+          ppos += P[a][a] + 2 * dt * P[a][a + 3] + dt * dt * P[a + 3][a + 3];
+        }
+        const w = 1 / (Math.max(ej.m.sigma, 1e-3) ** 2 + ppos / 3);
+        rd += w * rdj; dd += w * ddj; n++;
+        continue;
+      }
       const dx = s.s[2] * dt, dy = s.s[3] * dt;
       const rx = ej.m.x - s.s[0], ry = ej.m.y - s.s[1];
       // Weight 1 / (expected squared miss with full prediction): the sensor's noise plus the
@@ -112,6 +126,7 @@ export function createAdaptive(getConfig) {
         return {
           x: k.s[0] + gc * (pc.x - k.s[0]), y: k.s[1] + gc * (pc.y - k.s[1]),
           vx: 0, vy: 0, sigma: peekKF(k, nowMs, q()).sigma,
+          ...(k.D === 3 ? { z: k.s[2] + gc * (pc.z - k.s[2]), vz: 0 } : {}),
         };
       }
       const p = peekKF(k, nowMs, q()); // full prediction (what rewind reports)
@@ -120,6 +135,7 @@ export function createAdaptive(getConfig) {
         y: k.s[1] + g * (p.y - k.s[1]),
         vx: g * p.vx, vy: g * p.vy,
         sigma: p.sigma,
+        ...(k.D === 3 ? { z: k.s[2] + g * (p.z - k.s[2]), vz: g * p.vz } : {}),
       };
     },
     stats: () => inner.stats(),

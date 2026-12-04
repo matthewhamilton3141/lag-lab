@@ -200,3 +200,23 @@ test('identity views: a streaky sensor (50/50 overall, consistent from one answe
   // The first run of 4 looks like an honest sensor (trusted then, on T); once the runs show, never again.
   assert.equal(trustedAt, 0, 'not trusted after the first runs');
 });
+
+test('3D: readings with a z give a 3D estimate; a falling target is tracked with gravity', () => {
+  // A ball thrown up at 6 m/s from 1 m, falling at g: z(t) = 1 + 6t - g t^2 / 2 (t in s).
+  const g = 9.81;
+  const pos = (t) => { const s = t / 1000; return { x: 1 + 0.5 * s, y: 2, z: 1 + 6 * s - (g * s * s) / 2 }; };
+  const readings = [];
+  for (let t = 0; t <= 1000; t += 33) readings.push({ sensor: 'cam', tCapture: t, ...pos(t), sigma: 0.02, arrive: t + 40 });
+  for (let t = 0; t <= 1000; t += 300) readings.push({ sensor: 'vlm', tCapture: t, ...pos(t), sigma: 0.01, arrive: t + 400 });
+  readings.sort((a, b) => a.arrive - b.arrive);
+  const err = (layer) => {
+    feed(layer, readings);
+    const e = layer.estimate(1150), tr = pos(1150);
+    assert.ok(Number.isFinite(e.z) && Number.isFinite(e.vz));
+    return Math.hypot(e.x - tr.x, e.y - tr.y, e.z - tr.z);
+  };
+  const plain = err(createLagLayer({ authority: 'vlm', estimator: 'rewind' }));
+  const grav = err(createLagLayer({ authority: 'vlm', estimator: 'rewind', gravity: g }));
+  assert.ok(grav < 0.02, `with gravity ${grav}`);
+  assert.ok(grav < plain / 3, `gravity ${grav} vs constant velocity ${plain}`);
+});

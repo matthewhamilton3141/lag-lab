@@ -156,7 +156,7 @@ export function createWorldRenderer(canvas) {
 }
 
 /** Labels stack in a column beside their cluster, with a leader line when nudged off their mark. */
-function placeLabels(ctx, labels, c, W, H) {
+export function placeLabels(ctx, labels, c, W, H) {
   if (!labels.length) return;
   ctx.font = '11px Inter, system-ui, sans-serif'; ctx.textBaseline = 'middle'; ctx.setLineDash([]);
   const cx = labels.reduce((a, l) => a + l.ax, 0) / labels.length;
