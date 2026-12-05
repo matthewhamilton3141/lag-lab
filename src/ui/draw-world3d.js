@@ -18,7 +18,8 @@ export function createWorld3dRenderer(canvas) {
   const cam = { ...VIEW0 };
   let proj = null; // the last projection, for toMeters
 
-  function setup(view, cssW, cssH, extra = []) {
+  // tight: fit the floor and the cameras, not the ceiling's far corners (a closer view, for demo).
+  function setup(view, cssW, cssH, extra = [], tight = false) {
     const { width: W, height: H, depth: D } = view.config.world;
     const C = [W / 2, H / 2, D * 0.3];
     const R = Math.max(W, H) * 1.3;
@@ -30,7 +31,7 @@ export function createWorld3dRenderer(canvas) {
     const raw = (p) => { const d = sub(p, eye); const zc = dot(d, f); return [dot(d, r) / zc, dot(d, u) / zc, zc]; };
     // Fit the room's eight corners into the canvas.
     const corners = [];
-    for (const x of [0, W]) for (const y of [0, H]) for (const z of [0, D]) corners.push(raw([x, y, z]));
+    for (const x of [0, W]) for (const y of [0, H]) for (const z of tight ? [0, D * 0.5] : [0, D]) corners.push(raw([x, y, z]));
     for (const p of extra) corners.push(raw(p)); // cameras mounted outside the room stay in the picture
     const minX = Math.min(...corners.map((c) => c[0])), maxX = Math.max(...corners.map((c) => c[0]));
     const minY = Math.min(...corners.map((c) => c[1])), maxY = Math.max(...corners.map((c) => c[1]));
@@ -41,15 +42,21 @@ export function createWorld3dRenderer(canvas) {
     return P;
   }
 
-  function draw(view, { compare = false, pixels = null } = {}) {
+  // height: a fixed canvas height (demo mode fills the window); demo: narrate what the look-alike does.
+  function draw(view, { compare = false, pixels = null, height = null, demo = false } = {}) {
     const { width: W, height: H, depth: D } = view.config.world;
     const cssW = canvas.parentElement.clientWidth || 600;
-    const cssH = Math.round(cssW * 0.62);
+    const cssH = height ? Math.max(240, Math.round(height)) : Math.round(cssW * 0.62);
     const { ctx } = fitCanvas(canvas, cssW, cssH);
     const c = theme();
-    // With pictures in the top right corner, fit the room in the space to their left.
-    const reserve = pixels?.last && cssW >= 600 ? pipWidth(cssW, Boolean(pixels.camB)) + 16 : 0;
-    const P = setup(view, cssW - reserve, cssH, [pixels?.cam?.pos, pixels?.camB?.pos].filter(Boolean));
+    // With pictures in the top right corner, fit the room in the space to their left (and left of
+    // their caption, which can be wider than they are, plus room for a camera's label).
+    const two = Boolean(pixels?.camB), narrow = cssW < 600;
+    const caption = pixels?.last ? pipCaption(pixels, two, narrow) : [];
+    ctx.font = FONT;
+    const capW = Math.max(0, ...caption.map((l) => ctx.measureText(l).width));
+    const reserve = pixels?.last && !narrow ? Math.max(pipWidth(cssW, two), capW) + 30 : 0;
+    const P = setup(view, cssW - reserve, cssH, [pixels?.cam?.pos, pixels?.camB?.pos].filter(Boolean), demo);
     ctx.clearRect(0, 0, cssW, cssH);
     ctx.fillStyle = c.bg; ctx.fillRect(0, 0, cssW, cssH);
 
@@ -64,12 +71,12 @@ export function createWorld3dRenderer(canvas) {
     ctx.font = '11px Inter, system-ui, sans-serif'; ctx.fillStyle = c.ink2; ctx.textBaseline = 'middle';
     const tick = P(0, 0, D);
     ctx.globalAlpha = 0.8; ctx.fillText(`${D} m`, tick.x + 5, tick.y);
-    ctx.globalAlpha = 0.6; ctx.fillText('drag to turn', 10, cssH - 10);
+    ctx.globalAlpha = 0.6; if (!demo) ctx.fillText('drag to turn', 10, cssH - 10);
 
     // Cameras (world.camera3d.pos, or a sensor's own pos; world.camera3d2 when there is a second).
     const camAt = (name) => view.config.sensors[name]?.pos ?? view.config.world.camera3d?.pos ?? [W / 2, -1, 4];
     const cams = new Map();
-    for (const n of ['fast', 'slow']) if (view.config.sensors[n]?.enabled) cams.set(camAt(n).join(','), { p: camAt(n), label: 'camera' });
+    for (const n of ['fast', 'slow']) if (view.config.sensors[n]?.enabled) cams.set(camAt(n).join(','), { p: camAt(n), label: two ? 'camera 1' : 'camera' });
     if (pixels?.camB) cams.set(pixels.camB.pos.join(','), { p: pixels.camB.pos, label: 'camera 2' });
     for (const { p, label } of cams.values()) {
       const q = P(p[0], p[1], p[2]);
@@ -154,7 +161,7 @@ export function createWorld3dRenderer(canvas) {
       line(ctx, P(ea.x, ea.y, ea.z ?? 0), P(tr.x, tr.y, tr.z ?? 0)); ctx.setLineDash([]);
     }
 
-    const labels = [];
+    const labels = [], late = []; // late: ball labels, drawn over everything
     for (const it of items) {
       const { q } = it;
       ctx.setLineDash([]);
@@ -176,13 +183,13 @@ export function createWorld3dRenderer(canvas) {
         const rad = Math.max(6, q.s * 0.3);
         ctx.globalAlpha = 0.9; ctx.strokeStyle = c.ink; ctx.lineWidth = 1.6;
         ctx.beginPath(); ctx.arc(q.x, q.y, rad - 0.8, 0, Math.PI * 2); ctx.stroke();
-        ctx.globalAlpha = 0.6; ctx.fillStyle = c.ink2; ctx.font = '11px Inter, system-ui, sans-serif'; ctx.textBaseline = 'middle';
-        ctx.fillText('look-alike', q.x + rad + 4, q.y);
+        late.push(() => sideLabel(ctx, c, 'look-alike', q, rad, q.x >= P(tr.x, tr.y, tr.z ?? 0).x));
       } else if (it.kind === 'truth') {
         const rad = Math.max(6, q.s * 0.3);
         ctx.globalAlpha = 1; ctx.fillStyle = c.ink;
         ctx.beginPath(); ctx.arc(q.x, q.y, rad, 0, Math.PI * 2); ctx.fill();
         ctx.strokeStyle = c.bg; ctx.lineWidth = 1.5; ctx.stroke();
+        if (dc) late.push(() => sideLabel(ctx, c, 'target', q, rad, q.x > P(dc.x, dc.y, dc.z).x));
       } else if (it.kind === 'est') {
         const k = it.on ? 10 : 7;
         ctx.globalAlpha = it.on ? 1 : 0.5; ctx.strokeStyle = c.ink; ctx.lineWidth = it.on ? 2 : 1.2;
@@ -204,16 +211,18 @@ export function createWorld3dRenderer(canvas) {
     }
     ctx.setLineDash([]);
     placeLabels(ctx, labels, c, cssW, cssH);
-    if (pixels?.last) drawPip(ctx, c, view, pixels, cssW);
+    for (const f of late) f();
+    if (pixels?.last) drawPip(ctx, c, view, pixels, cssW, caption);
+    if (demo && pixels) narrate(ctx, c, pixels, cssH);
     ctx.globalAlpha = 1;
   }
 
   // Picture-in-picture: the frames the local camera(s) saw, top right, with what they found.
   const pips = [0, 1].map(() => ({ canvas: typeof document !== 'undefined' ? document.createElement('canvas') : null, t: null, img: null }));
-  function drawPip(ctx, c, view, { cam, camB, last, stats }, cssW) {
+  function drawPip(ctx, c, view, { cam, camB, last }, cssW, caption) {
     const panes = [{ cam, frame: last.frame, det: last.det }];
     if (camB && last.frameB) panes.push({ cam: camB, frame: last.frameB, det: last.detB });
-    const two = panes.length === 2;
+    const two = Boolean(camB);
     const w = pipWidth(cssW, two);
     const x0 = cssW - w - 10;
     let y0 = 10, h = 0;
@@ -224,21 +233,9 @@ export function createWorld3dRenderer(canvas) {
     });
     y0 -= 6;
     // Caption: what was found, and how sure the reading is.
-    ctx.font = '11px Inter, system-ui, sans-serif'; ctx.textBaseline = 'top'; ctx.textAlign = 'right';
+    ctx.font = FONT; ctx.textBaseline = 'top'; ctx.textAlign = 'right';
     ctx.fillStyle = c.ink2; ctx.globalAlpha = 0.95;
-    const narrow = cssW < 600, r = last.reading, d = last.det ?? last.detB;
-    const sdOf = (x) => { const v = 100 * longAxis(x.cov).sd; return `±${v.toFixed(v < 1 ? 1 : 0)} cm`; };
-    let cap = narrow ? 'no ball found' : 'Local camera: no ball found', cap2 = '';
-    if (r?.nCams === 2) {
-      cap = narrow ? `fused: ${sdOf(r)}` : `Lines of sight meet within ${(100 * last.gap).toFixed(1)} cm: fused, ${sdOf(r)}`;
-      cap2 = `each alone: ${sdOf(last.det)} and ${sdOf(last.detB)}`;
-    } else if (r && d) {
-      const which = two ? `camera ${last.det ? 1 : 2} only: ` : '';
-      cap = narrow ? `${which}${d.rangeM.toFixed(1)} m ${sdOf(d)}` : `${which}ball ${(2 * d.rPx).toFixed(1)} px across, so ${d.rangeM.toFixed(1)} m away, ${sdOf(d)}`;
-    }
-    if (!cap2 && stats?.frames) cap2 = `found in ${Math.round((100 * stats.found) / stats.frames)}% of frames`;
-    ctx.fillText(cap, x0 + w, y0 + 5);
-    if (!narrow && cap2) ctx.fillText(cap2, x0 + w, y0 + 19);
+    caption.forEach((l, i) => ctx.fillText(l, x0 + w, y0 + 5 + 14 * i));
     ctx.textAlign = 'left';
   }
 
@@ -310,6 +307,49 @@ export function createWorld3dRenderer(canvas) {
   function resetView() { Object.assign(cam, VIEW0); }
 
   return { draw, toMeters, orbit, resetView };
+}
+
+const FONT = '11px Inter, system-ui, sans-serif';
+
+/** The lines under the pictures: what was found, and how sure the reading is. */
+function pipCaption({ last, stats }, two, narrow) {
+  const r = last.reading, d = last.det ?? last.detB;
+  const sd = (x) => { const v = 100 * longAxis(x.cov).sd; return v.toFixed(v < 1 ? 1 : 0); };
+  if (r?.nCams === 2) {
+    if (narrow) return [`fused: ±${sd(r)} cm`];
+    return [`Lines of sight meet within ${(100 * last.gap).toFixed(1)} cm`, `fused ±${sd(r)} cm · alone ±${sd(last.det)}, ±${sd(last.detB)} cm`];
+  }
+  const found = stats?.frames ? `found in ${Math.round((100 * stats.found) / stats.frames)}% of frames` : null;
+  if (r && d) {
+    const which = two ? `camera ${last.det ? 1 : 2} only: ` : '';
+    if (narrow) return [`${which}${d.rangeM.toFixed(1)} m ±${sd(d)} cm`];
+    return [`${which}ball ${(2 * d.rPx).toFixed(1)} px across`, `so ${d.rangeM.toFixed(1)} m away, ±${sd(d)} cm`];
+  }
+  return narrow ? ['no ball found'] : ['Local camera: no ball found', found].filter(Boolean);
+}
+
+/** A label beside a ball, on the left or the right. */
+function sideLabel(ctx, c, text, q, rad, right) {
+  const x = q.x + (right ? rad + 6 : -rad - 6), y = q.y - rad - 4;
+  ctx.setLineDash([]); ctx.font = FONT; ctx.textBaseline = 'middle'; ctx.textAlign = right ? 'left' : 'right';
+  ctx.globalAlpha = 0.9; ctx.strokeStyle = c.bg; ctx.lineWidth = 3; ctx.lineJoin = 'round'; ctx.strokeText(text, x, y);
+  ctx.fillStyle = c.ink; ctx.fillText(text, x, y);
+  ctx.textAlign = 'left';
+}
+
+/** Demo mode: one line, bottom left, on what the look-alike is up to and why it fails. */
+function narrate(ctx, c, { camB, last }, cssH) {
+  const ph = last?.decoyPhase;
+  const lines = {
+    roam: ['A robot follows a ball it sees through cameras whose readings arrive late.', camB ? 'Two cameras: their lines of sight must meet on the ball.' : 'One camera: it judges distance from size alone.'],
+    approach: ['A look-alike flies in…', ''],
+    escort: [`…and rides in front of the target, hiding it from ${camB ? 'camera 1' : 'the camera'}.`, camB ? 'Camera 2 sees both balls apart, so the robot keeps the one it was tracking.' : 'To the camera it looks just like the target, a little nearer.'],
+    leave: ['It peels off.', camB ? 'The robot stays on the real one.' : 'One camera can\'t tell them apart.'],
+  }[ph] ?? (ph ? null : ['A robot follows a ball it sees through cameras whose readings arrive late.', '']);
+  if (!lines) return;
+  ctx.globalAlpha = 1; ctx.fillStyle = c.ink; ctx.textBaseline = 'alphabetic'; ctx.textAlign = 'left';
+  ctx.font = '600 16px Inter, system-ui, sans-serif'; ctx.fillText(lines[0], 16, cssH - (lines[1] ? 36 : 16));
+  if (lines[1]) { ctx.font = '14px Inter, system-ui, sans-serif'; ctx.fillStyle = c.ink2; ctx.fillText(lines[1], 16, cssH - 14); }
 }
 
 const pipWidth = (cssW, two) => Math.round(two ? Math.min(240, Math.max(120, cssW * 0.24)) : Math.min(300, Math.max(130, cssW * 0.3)));

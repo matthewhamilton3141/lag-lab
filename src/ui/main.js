@@ -2,6 +2,9 @@
 // ?compare start with Compare all on;  ?at=<ms> fast-forward the sim on load;  ?theme=light|dark force a theme (not saved)
 // ?smoke headless self-check: advance 5 s, render, write PASS/FAIL into body[data-smoke] and <pre id="smoke">
 // ?smoke=live live self-check: both sensors live against ?remote (default http://localhost:8766) for ~6 s of real time
+// ?demo  a recording preset: 3D, two cameras on pixels, a look-alike, seed 2 from 4 s (its first pass comes
+//        ~2.5 s in), dark, the view filling the window and narrated; Space pauses, R restarts. Any param
+//        overrides; ?demo&pixels=1 is the same with one camera (fooled at ~4.5 s).  ?seed=<n> start seed
 // ?remote=<url> prefill the live server URL;  ?live=remote|local|both start with those live models on
 import { ESTIMATOR_IDS, TICK_MS } from '../contracts.js';
 import { createWorldRenderer } from './draw-world.js';
@@ -15,6 +18,13 @@ import { PROTOCOL } from '../live/protocol.js';
 import { createPixels3d, pixelsKey } from '../live/pixels3d.js';
 
 const params = new URLSearchParams(location.search);
+const DEMO = params.has('demo');
+if (DEMO) {
+  for (const [k, v] of [['dims', '3'], ['pixels', '2'], ['twin', ''], ['seed', '2'], ['at', '4000'], ['theme', 'dark']]) if (!params.has(k)) params.set(k, v);
+  if (params.get('pixels') === '1') params.set('pixels', ''); // ?demo&pixels=1: one camera, to show it fooled
+  if (params.get('twin') === '0') params.delete('twin');
+  document.body.classList.add('demo');
+}
 const SMOKE = params.has('smoke');
 const SMOKE_LIVE = params.get('smoke') === 'live';
 const LIVE_SMOKE_MS = 6000;
@@ -34,6 +44,7 @@ async function boot() {
   if (typeof mod.createWorld !== 'function') throw new Error('world.js has no createWorld export');
   // ?dims=3&motion=throw&gravity&pixels (pixels=2: two cameras; &twin: a look-alike): start in 3D (links from the reading page use these).
   const start = {};
+  if (params.get('seed') !== null && Number.isFinite(Number(params.get('seed')))) start.seed = Math.max(0, Math.floor(Number(params.get('seed'))));
   if (params.get('dims') === '3') start.world = { dims: 3 };
   if (params.get('motion')) start.target = { motion: params.get('motion') };
   if (start.target?.motion === 'throw') start.estimators = { maxSpeedMps: 12 };
@@ -90,7 +101,7 @@ async function boot() {
     const in3d = view.config.world.dims === 3;
     const pv = in3d ? pixelsView() : null;
     const liveFlight = in3d ? (pv?.pending ?? []) : live.inFlight();
-    rendererFor(view).draw(view, { compare: ui.compare, liveInFlight: liveFlight, pixels: pv });
+    rendererFor(view).draw(view, { compare: ui.compare, liveInFlight: liveFlight, pixels: pv, demo: DEMO, height: DEMO ? $('world-wrap').clientHeight : null });
     chartR.draw(view);
     live.drawCamera();
     const now = performance.now();
@@ -136,6 +147,13 @@ async function boot() {
     render(true);
   };
   $('reset').addEventListener('click', doReset);
+  if (DEMO) {
+    document.addEventListener('keydown', (ev) => {
+      if (ev.target.closest?.('input, select, textarea')) return;
+      if (ev.code === 'Space') { ev.preventDefault(); setPlaying(!ui.playing); }
+      else if (ev.key === 'r' || ev.key === 'R') location.reload();
+    });
+  }
   seed.addEventListener('change', doReset);
 
   // Pointer steering (only matters in 'pointer' motion; harmless otherwise)

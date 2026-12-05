@@ -255,3 +255,10 @@ body[data-smoke] #smoke { display: block; padding: 12px 20px; margin: 0; font-fa
 .check.perc.off input { cursor: default; }
 .perc-note { margin-top: -6px; }
 .check.perc.sub + .perc-note { margin-left: 22px; }
+
+/* ?demo: for recording. The 3D view fills the window; the panel, transport and chart step aside. */
+body.demo { height: 100vh; display: flex; flex-direction: column; overflow: hidden; }
+body.demo .app { flex: 1; min-height: 0; grid-template-columns: minmax(0, 1fr); max-width: none; width: 100%; padding: 12px 16px; }
+body.demo .stage { min-height: 0; gap: 10px; }
+body.demo .panel, body.demo .bar, body.demo .chart-wrap, body.demo .table-scroll { display: none; }
+body.demo .world-wrap { flex: 1; min-height: 0; overflow: hidden; }
