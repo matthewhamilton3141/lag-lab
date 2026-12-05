@@ -105,6 +105,7 @@ td .swatch { vertical-align: middle; margin-right: 8px; }
 /* Controls */
 .group { display: flex; flex-direction: column; gap: 10px; }
 .group + .group { border-top: 1px solid var(--line); padding-top: 18px; }
+.group[hidden], .check[hidden] { display: none; }
 .row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 
 .bar { display: flex; justify-content: space-between; align-items: center; gap: 10px 16px; flex-wrap: wrap; margin-bottom: -6px; }

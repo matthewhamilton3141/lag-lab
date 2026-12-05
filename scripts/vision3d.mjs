@@ -28,6 +28,7 @@ import { detect3d, fromBlob, fromBox, DETECT3D_DEFAULTS } from '../src/live/dete
 import { writeFileSync } from 'node:fs';
 import { encodeGrayPng } from '../src/live/png.js';
 import { createWorld } from '../src/sim/world.js';
+import { createPixels3d, WIDE_CAMERA3D } from '../src/live/pixels3d.js';
 import { createSchedule } from '../src/sim/sensors.js';
 import { DEFAULTS, ESTIMATORS, mergeConfig } from '../src/contracts.js';
 import { makeRng, streamFor } from '../src/sim/rng.js';
@@ -39,7 +40,7 @@ const WORLD = { width: 20, height: 12, depth: 6 };
 // The pixel camera: world.camera3d (pos, lookAt, hfovDeg). This bench mounts it higher and
 // wider than the 3D sim's default (6 m up, 120 degrees: 95% of the room in view, against 59%
 // at 4 m and 100 degrees), and the simulated cameras it compares against sit in the same spot.
-export const WIDE = { world: { camera3d: { pos: [10, -1, 6], lookAt: [10, 5, 0], hfovDeg: 120 } } };
+export const WIDE = { world: { camera3d: WIDE_CAMERA3D } };
 const camFor = (cfg) => createPinhole({ pos: cfg.world.camera3d?.pos ?? [10, -1, 4], lookAt: cfg.world.camera3d?.lookAt, hfovDeg: cfg.world.camera3d?.hfovDeg });
 const CAM_CFG = mergeConfig(DEFAULTS, WIDE);
 
@@ -183,36 +184,17 @@ function loop() {
     for (const seed of seeds) {
       const cfg = mergeConfig(base, { seed, ...(pixels ? { sensors: { fast: { source: 'live' } } } : {}) });
       const w = createWorld(cfg);
-      const cam = camFor(w.peek().config);
-      const clock = createSchedule('fast');
-      const lat = streamFor(seed, 'vision3d:latency');
-      const sp = w.peek().config.sensors.fast;
-      const pending = [];
+      const px = pixels ? createPixels3d({ world: w }) : null;
       const ticks = Math.floor((seconds * 1000) / 10);
       for (let i = 0; i < ticks; i++) {
         w.step();
-        const pk = w.peek();
-        const t = pk.t;
-        if (pixels) {
-          // Due readings first (they reach the robot now), then this tick's capture.
-          for (let j = pending.length - 1; j >= 0; j--) if (pending[j].tArrive <= t) { w.inject(pending[j].m); pending.splice(j, 1); }
-          if (clock.due(t, sp.rateHz ?? 30, true)) {
-            frames++;
-            const f = renderFrame3d({ cam, world: pk.config.world, ball: pk.truth, seed, t });
-            const hint = pk.est ? { x: pk.est.x, y: pk.est.y, z: pk.est.z ?? 1 } : null;
-            const d = detect3d(f, cam, { radiusM: BALL3D.radiusM, hint });
-            const zl = lat.normal();
-            if (d) {
-              found++;
-              pending.push({ tArrive: t + Math.max(0, Math.round((sp.latencyMs ?? 40) + (sp.jitterMs ?? 15) * zl)),
-                m: { sensor: 'fast', tCapture: t, x: d.x, y: d.y, z: d.z, sigma: d.sigma, cov: d.cov } });
-            }
-          }
-        }
+        px?.tick();
+        const t = w.peek().t;
         if (t < 2000) continue;
         const s = w.sample();
         for (const id of ids) if (s.err[id] != null) acc[id].push(s.err[id]);
       }
+      if (px) { frames += px.stats().frames; found += px.stats().found; }
     }
     const rmse = Object.fromEntries(ids.map((id) => [id, Math.sqrt(acc[id].reduce((a, v) => a + v * v, 0) / Math.max(1, acc[id].length))]));
     return { rmse, frames, found };

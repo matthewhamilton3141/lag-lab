@@ -76,3 +76,26 @@ test('a remote box becomes a 3D reading: the fitted margin comes off, and it is 
   const dfit = fromBox(det, cam, BALL3D.radiusM, { scale: 2, model: 'IDEA-Research/grounding-dino-tiny' });
   assert.ok(dfit.cov[0][0] + dfit.cov[1][1] + dfit.cov[2][2] > blob.cov[0][0] + blob.cov[1][1] + blob.cov[2][2]);
 });
+
+test('the pixel camera drives a 3D world: frames rendered, the ball found, readings arrive late', async () => {
+  const { createPixels3d, WIDE_CAMERA3D } = await import('../src/live/pixels3d.js');
+  const w = createWorld({ seed: 3, world: { dims: 3, camera3d: WIDE_CAMERA3D }, sensors: { fast: { source: 'live' }, slow: { enabled: false } } });
+  const px = createPixels3d({ world: w, noise: 'table' });
+  let firstArrive = null;
+  for (let i = 0; i < 300; i++) {
+    w.step(); px.tick();
+    if (firstArrive === null && w.view().recent.some((m) => m.sensor === 'fast')) firstArrive = w.peek().t;
+  }
+  const st = px.stats();
+  assert.ok(st.frames >= 85 && st.found / st.frames > 0.9, JSON.stringify(st));
+  assert.ok(firstArrive > 10, `first reading arrived at ${firstArrive} ms: no latency`);
+  const e = w.view().err.rewind;
+  assert.ok(e < 0.5, `rewind error ${e} m`);
+});
+
+test("the browser's table noise is the same size as the exact noise", async () => {
+  const f = (noise) => renderFrame3d({ cam, world: WORLD, ball: null, t: 4, noise });
+  const flat = f(false), a = f(true), b = f('table');
+  const sd = (g) => { let s = 0; for (let i = 0; i < g.data.length; i++) s += (g.data[i] - flat.data[i]) ** 2; return Math.sqrt(s / g.data.length); };
+  assert.ok(Math.abs(sd(a) - sd(b)) < 0.15, `${sd(a)} vs ${sd(b)}`);
+});

@@ -12,6 +12,7 @@ import { buildControls } from './controls.js';
 import { invalidateTheme } from './style.js';
 import { buildLivePanel } from './live.js';
 import { PROTOCOL } from '../live/protocol.js';
+import { createPixels3d } from '../live/pixels3d.js';
 
 const params = new URLSearchParams(location.search);
 const SMOKE = params.has('smoke');
@@ -31,15 +32,20 @@ async function boot() {
   setupTheme();
   const mod = await import('../sim/world.js');
   if (typeof mod.createWorld !== 'function') throw new Error('world.js has no createWorld export');
-  // ?dims=3&motion=throw&gravity: start in 3D (links from the reading page use these).
+  // ?dims=3&motion=throw&gravity&pixels: start in 3D (links from the reading page use these).
   const start = {};
   if (params.get('dims') === '3') start.world = { dims: 3 };
   if (params.get('motion')) start.target = { motion: params.get('motion') };
   if (start.target?.motion === 'throw') start.estimators = { maxSpeedMps: 12 };
+  if (params.has('pixels') && start.world) {
+    const { WIDE_CAMERA3D } = await import('../live/pixels3d.js');
+    Object.assign(start.world, { camera3d: WIDE_CAMERA3D });
+    start.sensors = { fast: { source: 'live' } };
+  }
   if (params.has('gravity')) start.estimators = { ...start.estimators, gravity: 9.81, floor: { z: 0.11, restitution: 0.6, roll: 0.85 } };
   const world = mod.createWorld(start);
   const at = Number(params.get('at'));
-  if (!SMOKE && at > 0) world.advance(Math.min(at, 600000));
+  if (!SMOKE && at > 0 && !params.has('pixels')) world.advance(Math.min(at, 600000));
 
   const world2R = createWorldRenderer($('world'));
   const world3R = createWorld3dRenderer($('world'));
@@ -56,8 +62,19 @@ async function boot() {
     getConfig: () => world.view().config,
     onActive: () => render(true),
     onCompare: (on) => { ui.compare = on; render(true); },
-    onRestart: () => live?.restart(),
+    onRestart: () => { live?.restart(); px = null; },
   });
+  // 3D with real pixels: the local camera renders, detects and injects (src/live/pixels3d.js).
+  let px = null, pxT = -1;
+  function tickPixels() {
+    const v = world.peek();
+    if (v.config.sensors.fast?.source !== 'live') { px = null; return; }
+    const key = JSON.stringify(v.config.world.camera3d ?? {});
+    if (!px || px.camKey !== key || v.t < pxT) px = createPixels3d({ world, noise: 'table' });
+    pxT = v.t;
+    px.tick();
+  }
+  const pixelsView = () => (px ? { cam: px.cam, last: px.last(), stats: px.stats(), pending: px.pending() } : null);
   const remoteParam = params.get('remote');
   live = buildLivePanel({
     world, controls,
@@ -70,14 +87,17 @@ async function boot() {
   let lastTable = -Infinity;
   function render(force = false) {
     const view = world.view();
-    const liveFlight = live.inFlight();
-    rendererFor(view).draw(view, { compare: ui.compare, liveInFlight: liveFlight });
+    const in3d = view.config.world.dims === 3;
+    const pv = in3d ? pixelsView() : null;
+    const liveFlight = in3d ? (pv?.pending ?? []) : live.inFlight();
+    rendererFor(view).draw(view, { compare: ui.compare, liveInFlight: liveFlight, pixels: pv });
     chartR.draw(view);
     live.drawCamera();
     const now = performance.now();
     if (force || now - lastTable > 120) { table.update(view); lastTable = now; }
     const n = view.inFlight.length + liveFlight.length;
-    $('hud').textContent = `${(view.t / 1000).toFixed(1)} s · ${n} in flight${live.anyLive() ? ' · live' : ''}${ui.playing ? '' : ' · paused'}`;
+    const mode = in3d ? (pv ? ' · pixels' : '') : live.anyLive() ? ' · live' : '';
+    $('hud').textContent = `${(view.t / 1000).toFixed(1)} s · ${n} in flight${mode}${ui.playing ? '' : ' · paused'}`;
     return view;
   }
 
@@ -86,8 +106,10 @@ async function boot() {
   const setPlaying = (on) => { ui.playing = on; play.textContent = on ? 'Pause' : 'Play'; play.classList.toggle('on', !on); render(true); };
   play.addEventListener('click', () => setPlaying(!ui.playing));
   // Every world.step() is followed by exactly one live.tick(), so the driver sees each tick once.
-  const step = () => { world.step(); live.tick(); };
+  // In 3D the 2D live driver sits out (it would render 2D frames); the pixel camera ticks instead.
+  const step = () => { world.step(); if (world.peek().config.world.dims === 3) tickPixels(); else live.tick(); };
   $('step').addEventListener('click', () => { if (ui.playing) setPlaying(false); step(); render(true); });
+  if (!SMOKE && at > 0 && params.has('pixels')) for (let i = 0; i < Math.min(at, 120000) / TICK_MS; i++) step();
   const speedBtns = [...$('speed').querySelectorAll('button')];
   const setSpeed = (v) => {
     ui.speed = v;
@@ -169,7 +191,7 @@ async function boot() {
   }
 
   if (SMOKE_LIVE) return smokeLive(world, live, render, () => { setPlaying(true); startLoop({ timer: true }); });
-  if (SMOKE) return smoke(world, render);
+  if (SMOKE) return smoke(world, render, step, () => px?.stats() ?? null);
   startLoop();
 }
 
@@ -242,7 +264,7 @@ function canvasHasPixels(canvas) {
   return opaque > 100 && hi - lo > 20;
 }
 
-function smoke(world, render) {
+function smoke(world, render, step, pixelStats) {
   const problems = [];
   try {
     world.advance(5000);
@@ -314,6 +336,25 @@ function smoke(world, render) {
     for (const tr of document.querySelectorAll('#table tbody tr')) {
       if (tr.children.length !== heads.length) { problems.push('table row/header cell count differ'); break; }
     }
+
+    // 3D, then the local camera on real pixels: frames rendered, the ball found, 3D readings in.
+    const dims = document.getElementById('dims');
+    dims.value = '3'; dims.dispatchEvent(new Event('change'));
+    const pix = document.getElementById('pixels3d');
+    if (!pix || pix.closest('[hidden]')) problems.push('pixels switch missing or hidden in 3D');
+    else {
+      pix.checked = true; pix.dispatchEvent(new Event('change'));
+      for (let i = 0; i < 150; i++) step();
+      view = render(true);
+      const st = pixelStats();
+      if (!(st?.found > 0)) problems.push(`pixel camera found nothing (${JSON.stringify(st)})`);
+      if (!view.recent.some((m) => m.sensor === 'fast' && Number.isFinite(m.z) && m.cov)) problems.push('no pixel reading reached the world');
+      pix.checked = false; pix.dispatchEvent(new Event('change'));
+      if (world.view().config.sensors.fast.source !== 'sim') problems.push('pixels off did not restore the simulated sensor');
+    }
+    dims.value = '2'; dims.dispatchEvent(new Event('change'));
+    if (!document.getElementById('pixels-row').closest('[hidden]') && !document.getElementById('pixels-row').hidden) problems.push('pixels switch shown in 2D');
+    render(true);
   } catch (err) {
     problems.push(`threw: ${err.message}`);
     console.error(err);

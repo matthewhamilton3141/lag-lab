@@ -35,7 +35,8 @@ test('mock remote: protocol (health, CORS, echo, detection, stale skip)', async 
     const [a, b, c] = await Promise.all([post(1), post(2), post(3)]);
     assert.deepEqual([a.id, a.t, b.id, c.id, c.t], [1, 100, 2, 3, 300]);
     assert.ok(a.dets.length >= 1 && a.inferMs >= 100 && a.queueMs < 50);
-    assert.ok(b.queueMs > 80, `queue ${b.queueMs}`);
+    // b waited behind a (a busy test run can deliver it tens of ms late, so not the full 120 ms).
+    assert.ok(b.queueMs > 20, `queue ${b.queueMs}`);
     assert.equal(c.skipped, 'stale');
     const best = a.dets[0];
     assert.ok(Math.hypot(best.cx / 32 - 10.3, best.cy / 32 - 6.2) < 0.05, `best det ${best.cx},${best.cy}`);

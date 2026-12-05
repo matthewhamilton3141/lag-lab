@@ -86,7 +86,9 @@
         </div>
         <p class="note" id="pointer-note" hidden>Move or drag on the map to steer the target.</p>
         <label class="check" id="gravity-row" hidden><input type="checkbox" id="gravity"> Filters know gravity and the floor</label>
-        <p class="note" id="dims-note" hidden>In 3D the cameras see depth much worse than direction. The live models work in 2D only.</p>
+        <label class="check" id="pixels-row" hidden><input type="checkbox" id="pixels3d"> Local camera reads real pixels</label>
+        <p class="note" id="dims-note" hidden>In 3D the cameras see depth much worse than direction: each reading's streak is its doubt.
+          With real pixels, the local camera renders the room, finds the ball, and judges its distance by its size.</p>
       </div>
 
       <div class="group" id="live"></div>

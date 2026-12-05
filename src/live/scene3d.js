@@ -72,11 +72,30 @@ export function renderFrame3d({ cam, world, ball, seed = 1, t = 0, noise = true,
   }
   const out = new Uint8Array(W * H);
   const rng = noise ? makeRng((seed * 1000003 + t) >>> 0) : null;
+  if (noise === 'table') {
+    // The same noise, read from a fixed table at a random offset: ~10x faster (for the browser).
+    const tab = noiseTable(), mask = tab.length - 1, off = Math.floor(rng.next() * tab.length);
+    for (let i = 0; i < out.length; i++) {
+      const g = img[i] + tab[(i + off) & mask];
+      out[i] = g < 0 ? 0 : g > 255 ? 255 : Math.round(g);
+    }
+    return { width: W, height: H, data: out };
+  }
   for (let i = 0; i < out.length; i++) {
     const g = img[i] + (rng ? SCENE.pixelNoiseSd * rng.normal() : 0);
     out[i] = g < 0 ? 0 : g > 255 ? 255 : Math.round(g);
   }
   return { width: W, height: H, data: out };
+}
+
+let NOISE_TABLE = null;
+function noiseTable() {
+  if (!NOISE_TABLE) {
+    const r = makeRng(0x5eed), n = 1 << 18; // longer than a frame, so no repeat inside one
+    NOISE_TABLE = new Float32Array(n);
+    for (let i = 0; i < n; i++) NOISE_TABLE[i] = SCENE.pixelNoiseSd * r.normal();
+  }
+  return NOISE_TABLE;
 }
 
 /** The ball, ray-traced: Lambert shading with light from above, a highlight, antialiased edge. */

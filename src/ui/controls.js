@@ -1,6 +1,8 @@
 // Builds the control panel and binds every input to world.setConfig.
 import { ESTIMATORS, DEFAULTS } from '../contracts.js';
 import { swatch } from './style.js';
+import { WIDE_CAMERA3D } from '../live/pixels3d.js';
+import { CAMERA3D_DEFAULTS } from '../live/camera3d.js';
 import { PERCEPTION_SWITCHES, perceptionState, perceptionPatch, normalizePerception, perceptionAvailability } from './perception.js';
 
 const SENSOR_FIELDS = [
@@ -124,9 +126,12 @@ export function buildControls({ world, getConfig, onActive, onCompare, onRestart
   const gravity = document.getElementById('gravity');
   const throwOpt = motion.querySelector('option[value="throw"]');
   const FLOOR = { z: 0.11, restitution: 0.6, roll: 0.85 };
+  const pixelsRow = document.getElementById('pixels-row');
+  const pixels = document.getElementById('pixels3d');
   const applyDims = (d) => {
     dims.value = String(d);
     gravityRow.hidden = d !== 3;
+    pixelsRow.hidden = d !== 3;
     document.getElementById('dims-note').hidden = d !== 3;
     throwOpt.disabled = d !== 3;
     const liveGroup = document.getElementById('live');
@@ -137,6 +142,7 @@ export function buildControls({ world, getConfig, onActive, onCompare, onRestart
   dims.addEventListener('change', () => {
     const d = Number(dims.value);
     const p = { world: { dims: d } };
+    if (d !== 3 && pixels.checked) { pixels.checked = false; Object.assign(p, pixelsPatch(false)); liveSetters.fast?.(false); }
     if (d !== 3 && getConfig().target.motion === 'throw') {
       Object.assign(p, { target: { motion: 'wander' }, estimators: { maxSpeedMps: DEFAULTS.estimators.maxSpeedMps } });
       motion.value = 'wander'; applyMotion('wander');
@@ -150,7 +156,22 @@ export function buildControls({ world, getConfig, onActive, onCompare, onRestart
     world.reset();
     onRestart();
   });
-  syncers.push((c) => { applyDims(c.world.dims); gravity.checked = c.estimators.gravity > 0; });
+  // Real pixels (3D only): the local sensor becomes the rendered camera + blob detector
+  // (src/live/pixels3d.js, driven from main.js), mounted high and wide so it sees the room.
+  const pixelsPatch = (on) => ({
+    world: { camera3d: on ? WIDE_CAMERA3D : { ...DEFAULTS.world.camera3d, lookAt: CAMERA3D_DEFAULTS.lookAt, hfovDeg: CAMERA3D_DEFAULTS.hfovDeg } },
+    sensors: { fast: { source: on ? 'live' : 'sim' } },
+  });
+  pixels.checked = cfg.world.dims === 3 && cfg.sensors.fast?.source === 'live';
+  pixels.addEventListener('change', () => {
+    world.setConfig(pixelsPatch(pixels.checked));
+    liveSetters.fast?.(pixels.checked);
+    onRestart();
+  });
+  syncers.push((c) => {
+    applyDims(c.world.dims); gravity.checked = c.estimators.gravity > 0;
+    pixels.checked = c.world.dims === 3 && c.sensors.fast?.source === 'live';
+  });
   const speed = slider({
     label: 'Speed', min: 0.5, max: 6, step: 0.1, value: cfg.target.speed, fmt: (v) => `${v.toFixed(1)} m/s`,
     onInput: (v) => world.setConfig({ target: { speed: v } }),
@@ -189,10 +210,19 @@ export function buildControls({ world, getConfig, onActive, onCompare, onRestart
     // A live remote model only uses Rate (its delay is the real network + GPU). A live local model
     // also keeps Latency: the driver adds it on top of the real compute time, as a stand-in for the
     // camera and bus delay on a real robot.
-    const liveKeys = name === 'fast' ? ['rateHz', 'latencyMs'] : ['rateHz'];
-    liveNote.textContent = name === 'fast'
-      ? 'Live: the detector really runs on each frame. Rate and Latency (added to its real compute time) still apply.'
-      : 'Live: delay, noise and misses are real now. Only Rate applies.';
+    // In 3D, a "live" local sensor is the pixel camera (src/live/pixels3d.js): its noise and misses
+    // come from the picture, but its delay is still the sim's, so Jitter applies too.
+    let liveKeys = [];
+    const pixelMode = () => name === 'fast' && getConfig().world.dims === 3;
+    const setLiveText = () => {
+      liveKeys = pixelMode() ? ['rateHz', 'latencyMs', 'jitterMs'] : name === 'fast' ? ['rateHz', 'latencyMs'] : ['rateHz'];
+      liveNote.textContent = pixelMode()
+        ? 'Real pixels: each frame is rendered and the detector finds the ball in it, so noise and misses are real. Rate, Latency and Jitter still apply.'
+        : name === 'fast'
+          ? 'Live: the detector really runs on each frame. Rate and Latency (added to its real compute time) still apply.'
+          : 'Live: delay, noise and misses are real now. Only Rate applies.';
+    };
+    setLiveText();
     box.append(liveNote);
     const isLive = () => box.classList.contains('live');
     const paintDisabled = (enabled) => SENSOR_FIELDS.forEach((f, i) => {
@@ -201,12 +231,14 @@ export function buildControls({ world, getConfig, onActive, onCompare, onRestart
       fields[i].el.classList.toggle('sim-only', simOnly);
     });
     liveSetters[name] = (on) => {
+      setLiveText();
       box.classList.toggle('live', on);
       liveNote.hidden = !on;
-      shape.textContent = on ? `${shapeText} · live` : shapeText;
+      shape.textContent = on ? `${shapeText} · ${pixelMode() ? 'pixels' : 'live'}` : shapeText;
       paintDisabled(en.input.checked);
     };
     sensors.append(box);
+    if (cfg.sensors[name]?.source === 'live') liveSetters[name](true);
     syncers.push((c) => {
       const sc = c.sensors[name];
       en.input.checked = sc.enabled; box.classList.toggle('off', !sc.enabled);

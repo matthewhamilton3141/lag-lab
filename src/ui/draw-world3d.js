@@ -3,6 +3,11 @@
 // a shadow on the floor and a dotted line down to it, which is what lets the eye read
 // height from a flat picture. Drag to turn the view (unless the target follows the
 // pointer: then dragging steers it across the floor); double-click to reset the view.
+// Each reading is drawn with its doubt: a streak along its long axis (two sigma each way),
+// which for a camera is the line of sight, since size says distance far worse than position
+// in the picture says direction. With the local camera on real pixels, a picture-in-picture
+// shows the frame it saw, its field of view is drawn in the room, and the blob it found is
+// ringed, with the distance its size gave.
 import { ESTIMATOR_IDS } from '../contracts.js';
 import { DASH, theme, fitCanvas } from './style.js';
 import { placeLabels } from './draw-world.js';
@@ -35,7 +40,7 @@ export function createWorld3dRenderer(canvas) {
     return P;
   }
 
-  function draw(view, { compare = false } = {}) {
+  function draw(view, { compare = false, pixels = null } = {}) {
     const { width: W, height: H, depth: D } = view.config.world;
     const cssW = canvas.parentElement.clientWidth || 600;
     const cssH = Math.round(cssW * 0.62);
@@ -70,6 +75,16 @@ export function createWorld3dRenderer(canvas) {
       ctx.globalAlpha = 0.6; ctx.fillStyle = c.ink2; ctx.fillText('camera', q.x - 18, q.y - 12);
     }
 
+    // The pixel camera's field of view: a short pyramid along its four corner rays.
+    if (pixels?.cam) {
+      const pc = pixels.cam, o = P(...pc.pos), L = 0.7;
+      const far = [[0, 0], [pc.widthPx, 0], [pc.widthPx, pc.heightPx], [0, pc.heightPx]]
+        .map(([u, v]) => { const d = pc.ray(u, v); const k = L / dot(d, pc.forward); return P(pc.pos[0] + k * d[0], pc.pos[1] + k * d[1], pc.pos[2] + k * d[2]); });
+      ctx.lineWidth = 1; ctx.strokeStyle = c.ink2; ctx.globalAlpha = 0.5;
+      for (const h of far) line(ctx, o, h);
+      ctx.beginPath(); far.forEach((h, i) => (i ? ctx.lineTo(h.x, h.y) : ctx.moveTo(h.x, h.y))); ctx.closePath(); ctx.stroke();
+    }
+
     // Trail, with its shadow.
     const trail = view.trail;
     if (trail.length > 1) {
@@ -90,7 +105,7 @@ export function createWorld3dRenderer(canvas) {
       const age = Math.max(0, view.t - m.tArrive);
       items.push({ p: [m.x, m.y, m.z ?? 0], kind: 'recent', m, alpha: Math.max(0, 0.7 * (1 - age / 1000)) });
     }
-    for (const m of view.inFlight) {
+    for (const m of [...view.inFlight, ...(pixels?.pending ?? [])]) {
       const dur = Math.max(1, m.tArrive - m.tCapture);
       items.push({ p: [m.x, m.y, m.z ?? 0], kind: 'flight', m, prog: Math.min(1, Math.max(0, (view.t - m.tCapture) / dur)) });
     }
@@ -130,6 +145,12 @@ export function createWorld3dRenderer(canvas) {
       const { q } = it;
       ctx.setLineDash([]);
       if (it.kind === 'recent') {
+        const ax = it.m.cov && longAxis(it.m.cov);
+        if (ax && ax.sd > 0.02) {
+          const k = 2 * ax.sd, p = it.p;
+          ctx.globalAlpha = it.alpha * 0.45; ctx.strokeStyle = c.ink; ctx.lineWidth = 1;
+          line(ctx, P(p[0] - k * ax.v[0], p[1] - k * ax.v[1], p[2] - k * ax.v[2]), P(p[0] + k * ax.v[0], p[1] + k * ax.v[1], p[2] + k * ax.v[2]));
+        }
         ctx.globalAlpha = it.alpha; ctx.fillStyle = c.ink; mark(ctx, it.m.sensor, q.x, q.y, 2.4, true);
       } else if (it.kind === 'flight') {
         ctx.strokeStyle = c.ink; ctx.lineWidth = 1.2;
@@ -162,7 +183,71 @@ export function createWorld3dRenderer(canvas) {
     }
     ctx.setLineDash([]);
     placeLabels(ctx, labels, c, cssW, cssH);
+    if (pixels?.last) drawPip(ctx, c, view, pixels, cssW);
     ctx.globalAlpha = 1;
+  }
+
+  // Picture-in-picture: the frame the local camera saw, top right, with what it found.
+  const pip = typeof document !== 'undefined' ? document.createElement('canvas') : null;
+  let pipT = null, pipImg = null;
+  function drawPip(ctx, c, view, { cam: pc, last, stats }, cssW) {
+    const fr = last.frame;
+    if (pipT !== last.t) {
+      pipT = last.t;
+      if (pip.width !== fr.width || pip.height !== fr.height) { pip.width = fr.width; pip.height = fr.height; pipImg = null; }
+      const pctx = pip.getContext('2d');
+      pipImg ??= pctx.createImageData(fr.width, fr.height);
+      const src = fr.data, dst = pipImg.data;
+      for (let i = 0, j = 0; i < src.length; i++, j += 4) { dst[j] = dst[j + 1] = dst[j + 2] = src[i]; dst[j + 3] = 255; }
+      pctx.putImageData(pipImg, 0, 0);
+    }
+    const w = Math.round(Math.min(300, Math.max(130, cssW * 0.3))), h = Math.round((w * fr.height) / fr.width);
+    const x0 = cssW - w - 10, y0 = 10, s = w / fr.width;
+    ctx.globalAlpha = 1; ctx.setLineDash([]);
+    ctx.drawImage(pip, x0, y0, w, h);
+    ctx.strokeStyle = c.line; ctx.lineWidth = 1; ctx.strokeRect(x0 - 0.5, y0 - 0.5, w + 1, h + 1);
+    ctx.save();
+    ctx.beginPath(); ctx.rect(x0, y0, w, h); ctx.clip();
+    // The active estimate, where the camera would see it now: a small cross.
+    const e = view.est[view.config.active];
+    if (e) {
+      const q = pc.project([e.x, e.y, e.z ?? 0]);
+      if (q.depth > 0) {
+        const ex = x0 + q.u * s, ey = y0 + q.v * s, k = 5;
+        haloed(ctx, () => { ctx.beginPath(); ctx.moveTo(ex - k, ey); ctx.lineTo(ex + k, ey); ctx.moveTo(ex, ey - k); ctx.lineTo(ex, ey + k); ctx.stroke(); }, 1.2);
+      }
+    }
+    const d = last.det;
+    if (d) {
+      const dx = x0 + d.u * s, dy = y0 + d.v * s, r = Math.max(5, d.rPx * s + 4);
+      haloed(ctx, () => { ctx.beginPath(); ctx.arc(dx, dy, r, 0, Math.PI * 2); ctx.stroke(); }, 1.4);
+    }
+    ctx.restore();
+    // A loupe on the blob, pixel for pixel: the whole distance estimate comes from its size.
+    if (d) {
+      const n = 21, z = Math.round(Math.min(5, Math.max(3, (h * 0.42) / n))), L = n * z;
+      const sx = Math.round(d.u - n / 2), sy = Math.round(d.v - n / 2);
+      const lx = x0 + 6, ly = y0 + h - L - 6;
+      ctx.imageSmoothingEnabled = false;
+      ctx.drawImage(pip, sx, sy, n, n, lx, ly, L, L);
+      ctx.imageSmoothingEnabled = true;
+      ctx.globalAlpha = 1; ctx.strokeStyle = '#111'; ctx.lineWidth = 1; ctx.strokeRect(lx - 0.5, ly - 0.5, L + 1, L + 1);
+      ctx.font = '10px Inter, system-ui, sans-serif'; ctx.textBaseline = 'top';
+      ctx.fillStyle = 'rgba(0,0,0,0.55)'; ctx.fillRect(lx, ly, 22, 13);
+      ctx.fillStyle = '#fff'; ctx.fillText(`\u00d7${z}`, lx + 3, ly + 1.5);
+    }
+    // Caption under the picture: what was found, and how sure it is of the distance.
+    ctx.font = '11px Inter, system-ui, sans-serif'; ctx.textBaseline = 'top'; ctx.textAlign = 'right';
+    ctx.fillStyle = c.ink2; ctx.globalAlpha = 0.95;
+    let cap = 'Local camera: no ball found';
+    if (d) {
+      const ax = longAxis(d.cov);
+      cap = cssW < 600 ? `${(2 * d.rPx).toFixed(1)} px: ${d.rangeM.toFixed(1)} m \u00b1${(100 * ax.sd).toFixed(0)} cm`
+        : `Ball ${(2 * d.rPx).toFixed(1)} px across, so ${d.rangeM.toFixed(1)} m away, \u00b1${(100 * ax.sd).toFixed(0)} cm`;
+    } else if (cssW < 600) cap = 'no ball found';
+    ctx.fillText(cap, x0 + w, y0 + h + 5);
+    if (stats?.frames && cssW >= 600) ctx.fillText(`found in ${Math.round((100 * stats.found) / stats.frames)}% of frames`, x0 + w, y0 + h + 19);
+    ctx.textAlign = 'left';
   }
 
   /** Canvas pixel -> the point on the floor under it (z = 0), for 'pointer' motion. */
@@ -182,6 +267,25 @@ export function createWorld3dRenderer(canvas) {
   function resetView() { Object.assign(cam, VIEW0); }
 
   return { draw, toMeters, orbit, resetView };
+}
+
+/** A covariance's long axis: unit vector v and the sigma along it (power iteration). */
+function longAxis(C) {
+  let v = [0.36, 0.8, 0.48];
+  for (let i = 0; i < 12; i++) {
+    const w = [0, 1, 2].map((r) => C[r][0] * v[0] + C[r][1] * v[1] + C[r][2] * v[2]);
+    const n = Math.hypot(...w);
+    if (!(n > 0)) return null;
+    v = [w[0] / n, w[1] / n, w[2] / n];
+  }
+  const q = [0, 1, 2].reduce((acc, r) => acc + v[r] * (C[r][0] * v[0] + C[r][1] * v[1] + C[r][2] * v[2]), 0);
+  return { v, sd: Math.sqrt(Math.max(0, q)) };
+}
+
+/** Stroke twice: a wide light halo, then the dark line, so it reads on any gray. */
+function haloed(ctx, path, w) {
+  ctx.globalAlpha = 0.9; ctx.strokeStyle = '#fff'; ctx.lineWidth = w + 2.4; path();
+  ctx.globalAlpha = 1; ctx.strokeStyle = '#111'; ctx.lineWidth = w; path();
 }
 
 const sub = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
