@@ -5,6 +5,7 @@
 // ?demo  a recording preset: 3D, two cameras on pixels, a look-alike, seed 2 from 4 s (its first pass comes
 //        ~2.5 s in), dark, the view filling the window and narrated; Space pauses, R restarts. Any param
 //        overrides; ?demo&pixels=1 is the same with one camera (fooled at ~4.5 s).  ?seed=<n> start seed
+// ?record frames are stepped from outside: window.__lab.advance(ms) runs that much sim and draws (scripts/record.mjs)
 // ?remote=<url> prefill the live server URL;  ?live=remote|local|both start with those live models on
 import { ESTIMATOR_IDS, TICK_MS } from '../contracts.js';
 import { createWorldRenderer } from './draw-world.js';
@@ -31,6 +32,13 @@ const LIVE_SMOKE_MS = 6000;
 const MAX_TICKS_PER_FRAME = 40; // 400 ms of sim per frame at most; a background tab won't spiral
 
 const $ = (id) => document.getElementById(id);
+/** How far the robot's estimate is from the target now: '4 cm', '1.7 m'. */
+const offBy = (view) => {
+  const e = view.est[view.config.active], t = view.truth;
+  if (!e) return '?';
+  const d = Math.hypot(e.x - t.x, e.y - t.y, (e.z ?? 0) - (t.z ?? 0));
+  return d < 1 ? `${Math.round(d * 100)} cm` : `${d.toFixed(1)} m`;
+};
 
 boot().catch((err) => {
   console.error(err);
@@ -108,7 +116,9 @@ async function boot() {
     if (force || now - lastTable > 120) { table.update(view); lastTable = now; }
     const n = view.inFlight.length + liveFlight.length;
     const mode = in3d ? (pv ? ' · pixels' : '') : live.anyLive() ? ' · live' : '';
-    $('hud').textContent = `${(view.t / 1000).toFixed(1)} s · ${n} in flight${mode}${ui.playing ? '' : ' · paused'}`;
+    $('hud').textContent = DEMO && in3d
+      ? `${pv?.camB ? 'Two cameras' : 'One camera'} · robot's estimate ${offBy(view)} off`
+      : `${(view.t / 1000).toFixed(1)} s · ${n} in flight${mode}${ui.playing ? '' : ' · paused'}`;
     return view;
   }
 
@@ -210,6 +220,22 @@ async function boot() {
 
   if (SMOKE_LIVE) return smokeLive(world, live, render, () => { setPlaying(true); startLoop({ timer: true }); });
   if (SMOKE) return smoke(world, render, step, () => px?.stats() ?? null);
+  if (params.has('record')) {
+    ui.playing = false;
+    let acc = 0;
+    window.__lab = {
+      advance(ms) {
+        acc += ms;
+        const n = Math.floor(acc / TICK_MS + 1e-9);
+        acc -= n * TICK_MS;
+        for (let i = 0; i < n; i++) step();
+        render(true);
+        return world.view().t;
+      },
+    };
+    render(true);
+    return;
+  }
   startLoop();
 }
 

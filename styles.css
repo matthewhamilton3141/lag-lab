@@ -262,3 +262,4 @@ body.demo .app { flex: 1; min-height: 0; grid-template-columns: minmax(0, 1fr); 
 body.demo .stage { min-height: 0; gap: 10px; }
 body.demo .panel, body.demo .bar, body.demo .chart-wrap, body.demo .table-scroll { display: none; }
 body.demo .world-wrap { flex: 1; min-height: 0; overflow: hidden; }
+body.demo .hud { font-size: 15px; font-weight: 600; color: var(--ink); left: 16px; top: 12px; }
