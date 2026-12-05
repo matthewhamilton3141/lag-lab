@@ -6,6 +6,7 @@
 //   const px = createPixels3d({ world });
 //   world.step(); px.tick();          // once per tick, after the step
 //   px.last()                         // { t, frame, det, hint } of the newest capture
+//   px.seen()                         // { t, det, detB } of the newest capture the robot has received
 //
 // Second camera (world.camera3d2, e.g. SIDE_CAMERA3D): each capture renders both views. When
 // both find the ball and their lines of sight pass within GAP_M of each other, the two
@@ -61,7 +62,7 @@ export function createPixels3d({ world, noise = true, sensor = 'fast' }) {
   const stats = { frames: 0, found: 0, both: 0, apart: 0, onDecoy: 0, ambiguous: 0 };
   const dcfg = pk0.config.world.decoy3d;
   const decoy = dcfg ? createDecoy3d(pk0.config, seed, dcfg === true ? {} : dcfg) : null;
-  let last = null;
+  let last = null, seen = null;
   const wrongT = []; // capture times of readings nearer the look-alike than the target (last 2 s)
 
   function tick() {
@@ -71,7 +72,12 @@ export function createPixels3d({ world, noise = true, sensor = 'fast' }) {
     decoy?.step(10, pk.truth);
     const dState = decoy?.state() ?? null;
     // Due readings first (they reach the robot now), then this tick's capture.
-    for (let j = pending.length - 1; j >= 0; j--) if (pending[j].tArrive <= t) { world.inject(pending[j].m); pending.splice(j, 1); }
+    for (let j = pending.length - 1; j >= 0; j--) {
+      const p = pending[j];
+      if (p.tArrive > t) continue;
+      world.inject(p.m); pending.splice(j, 1);
+      if (!seen || p.m.tCapture > seen.t) seen = { t: p.m.tCapture, det: p.det, detB: p.detB };
+    }
     if (sp.source !== 'live' || !clock.due(t, sp.rateHz ?? 30, sp.enabled !== false)) return;
     stats.frames++;
     const balls = dState ? [pk.truth, dState] : [pk.truth];
@@ -110,11 +116,11 @@ export function createPixels3d({ world, noise = true, sensor = 'fast' }) {
     if (r) {
       stats.found++;
       pending.push({ tArrive: t + Math.max(0, Math.round((sp.latencyMs ?? 40) + (sp.jitterMs ?? 15) * zl)),
-        m: { sensor, tCapture: t, x: r.x, y: r.y, z: r.z, sigma: r.sigma, cov: r.cov, ...(wrong ? { wrong } : {}) } });
+        m: { sensor, tCapture: t, x: r.x, y: r.y, z: r.z, sigma: r.sigma, cov: r.cov, ...(wrong ? { wrong } : {}) }, det, detB });
     }
     last = { t, frame, det, hint, frameB, detB, gap, reading: r, decoy: dState, decoyPhase: decoy?.phase() ?? null,
       wrong, wrongA: onIt(det), wrongB: onIt(detB) };
   }
 
-  return { cam, camB, camKey, tick, decoy: () => decoy?.state() ?? null, last: () => last, wrong: () => new Set(wrongT), stats: () => ({ ...stats }), pending: () => pending.map((p) => ({ ...p.m, tArrive: p.tArrive })) };
+  return { cam, camB, camKey, tick, decoy: () => decoy?.state() ?? null, last: () => last, seen: () => seen, wrong: () => new Set(wrongT), stats: () => ({ ...stats }), pending: () => pending.map((p) => ({ ...p.m, tArrive: p.tArrive })) };
 }

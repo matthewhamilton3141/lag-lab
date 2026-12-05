@@ -59,7 +59,7 @@ function step() {
 }
 
 const LINES = {
-  start: ['Same run, same look-alike. Left: one camera. Right: two.', 'Every reading reaches the robot late; it rewinds and replays them, like game netcode.'],
+  start: ['Same run, same look-alike. Left: one camera. Right: two.', 'Readings reach the robot late. It predicts forward to now; when a late one arrives, it rewinds, replays and predicts again, like rollback netcode.'],
   approach: ['A look-alike flies in…', 'Same size, same color. The cameras only ever see "a ball".'],
   escort: ['…and hides in front of the target, on camera 1\'s line of sight.', 'Camera 1 now sees only the look-alike. Readings that land on it are red.'],
   leave: ['It peels off.', 'Camera 2 saw both balls apart the whole time, so the right side kept the real one.'],
@@ -77,7 +77,7 @@ function render() {
     const v = s.world.view();
     const wrap = $(`w${s.i}`).parentElement;
     s.R.draw(v, {
-      pixels: { cam: s.px.cam, camB: s.px.camB, decoy: s.px.decoy(), last: s.px.last(), stats: s.px.stats(), pending: s.px.pending(), wrongSet: s.px.wrong() },
+      pixels: { cam: s.px.cam, camB: s.px.camB, decoy: s.px.decoy(), last: s.px.last(), seen: s.px.seen(), stats: s.px.stats(), pending: s.px.pending(), wrongSet: s.px.wrong() },
       height: wrap.clientHeight, pipAt: CLEAN ? 'none' : 'bottom', fitExtra: [SIDE_CAMERA3D.pos], story: true,
       clean: CLEAN, focus: CLEAN ? focus : null, zoom: ZOOM,
     });

@@ -93,7 +93,7 @@ async function boot() {
     pxT = v.t;
     px.tick();
   }
-  const pixelsView = () => (px ? { cam: px.cam, camB: px.camB, decoy: px.decoy(), last: px.last(), stats: px.stats(), pending: px.pending(), wrongSet: px.wrong() } : null);
+  const pixelsView = () => (px ? { cam: px.cam, camB: px.camB, decoy: px.decoy(), last: px.last(), seen: px.seen(), stats: px.stats(), pending: px.pending(), wrongSet: px.wrong() } : null);
   const remoteParam = params.get('remote');
   live = buildLivePanel({
     world, controls,

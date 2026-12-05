@@ -103,8 +103,10 @@ export function createWorld3dRenderer(canvas, view0 = VIEW0) {
     }
 
     // The pixel cameras' fields of view (a short pyramid along the four corner rays), and each
-    // one's line of sight to the ball it found in its newest frame: with two, they cross there.
-    for (const [pc, det] of [[pixels?.cam, pixels?.last?.det], [pixels?.camB, pixels?.last?.detB]]) {
+    // one's line of sight to the ball it found in the newest frame the robot has received (seen;
+    // not the newest captured, which is still on its way): with two, they cross there.
+    const sn = pixels?.seen !== undefined ? pixels.seen : pixels?.last;
+    for (const [pc, det] of [[pixels?.cam, sn?.det], [pixels?.camB, sn?.detB]]) {
       if (!pc) continue;
       const o = P(...pc.pos), L = 0.7;
       const far = [[0, 0], [pc.widthPx, 0], [pc.widthPx, pc.heightPx], [0, pc.heightPx]]
@@ -115,8 +117,21 @@ export function createWorld3dRenderer(canvas, view0 = VIEW0) {
       if (det) {
         const d = pc.ray(det.u, det.v), k = det.rangeM + 1.5;
         ctx.globalAlpha = 0.35; ctx.setLineDash([2, 3]);
-        line(ctx, o, P(pc.pos[0] + k * d[0], pc.pos[1] + k * d[1], pc.pos[2] + k * d[2]));
+        const e = P(pc.pos[0] + k * d[0], pc.pos[1] + k * d[1], pc.pos[2] + k * d[2]);
+        line(ctx, o, e);
         ctx.setLineDash([]);
+        // clean zooms in, so the camera is usually off screen: name the line where it comes in.
+        const m = 14, inside = (p) => p.x >= m && p.x <= cssW - m && p.y >= m && p.y <= cssH - m;
+        if (clean && !inside(o) && inside(e)) {
+          let lo = 0, hi = 1; // e + s (o - e): inside at lo, outside at hi
+          for (let i = 0; i < 24; i++) { const s = (lo + hi) / 2; (inside({ x: e.x + s * (o.x - e.x), y: e.y + s * (o.y - e.y) }) ? (lo = s) : (hi = s)); }
+          const s = Math.max(0, lo - 12 / Math.max(1, Math.hypot(o.x - e.x, o.y - e.y)));
+          const lx = e.x + s * (o.x - e.x), ly = e.y + s * (o.y - e.y);
+          ctx.font = '600 17px Inter, system-ui, sans-serif'; ctx.fillStyle = c.ink2; ctx.globalAlpha = 0.9;
+          ctx.textBaseline = 'middle'; ctx.textAlign = lx > cssW / 2 ? 'right' : 'left';
+          ctx.fillText(two ? (pc === pixels.camB ? 'camera 2' : 'camera 1') : 'camera', lx + (lx > cssW / 2 ? -10 : 10), ly);
+          ctx.textAlign = 'left'; ctx.font = '11px Inter, system-ui, sans-serif';
+        }
       }
     }
 

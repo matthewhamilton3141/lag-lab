@@ -17,7 +17,7 @@ Seven strategies run side by side on the exact same measurement stream. Each one
 | Interpolate | entity interpolation |
 | Dead reckoning | dead reckoning |
 | Filter on arrival | none (a common bug) |
-| Rewind & replay | server reconciliation + lag compensation |
+| Rewind & replay | rollback: rewind to the capture time (as lag compensation does), replay what came after, predict to now |
 | Delayed horizon | delay-based netcode (PX4 drones, see below) |
 | Adaptive predict | none (see below) |
 
@@ -763,7 +763,7 @@ The second camera cuts readings on the decoy by a factor of 6 to 10, and the fil
 
 `node scripts/record.mjs --url "/?demo&pixels=1" --secs 9 --out one.mp4` records it without a screen recorder: headless Chrome steps the sim exactly 1/30 s per frame (`?record`), so the video is smooth however busy the machine is. The default size is 1280×720 at 2× (2560×1440). It needs ffmpeg and the server running (`--base` if it isn't on :5190).
 
-`/duel.html` is the same run side by side: one camera on the left, two on the right. They share a seed, so the target and the look-alike fly the same paths in both. Readings that land on the look-alike turn red, as does the robot's error once it's pulled more than 0.5 m off. The newest cloud AI answer is labeled with its age, with a line to where the ball is now. Each side has its robot's error over the last 8 s. Time slows to 0.4× while the look-alike hides (`?slow=1` turns that off), and at the end the top line gives each side's worst error during the pass. Seed 2: one camera is pulled 2.0 m off, two cameras never more than 22 cm. To record it at 1920×1080: `node scripts/record.mjs --url /duel.html --w 1600 --h 900 --scale 1.5 --vw 1920 --secs 15 --out duel.mp4`.
+`/duel.html` is the same run side by side: one camera on the left, two on the right. They share a seed, so the target and the look-alike fly the same paths in both. Readings that land on the look-alike turn red, as does the robot's error once it's pulled more than 0.5 m off. The newest cloud AI answer is labeled with its age, with a line to where the ball is now. Each camera's dashed line of sight is to the ball it found in the newest frame the robot has received, so it trails the ball by the camera's latency (about 40 ms): it never shows what the robot doesn't know yet. Each side has its robot's error over the last 8 s. Time slows to 0.4× while the look-alike hides (`?slow=1` turns that off), and at the end the top line gives each side's worst error during the pass. Seed 2: one camera is pulled 2.0 m off, two cameras never more than 22 cm. To record it at 1920×1080: `node scripts/record.mjs --url /duel.html --w 1600 --h 900 --scale 1.5 --vw 1920 --secs 15 --out duel.mp4`.
 
 `/duel.html?clean` is the version for a video watched on a phone. It drops the camera pictures, headers, streaks and small labels. The view follows the action at 2.4× zoom, the balls are drawn bigger and labeled "real ball" and "fake ball", and the robot is a bold cross that turns red and gets a "robot" label while it's more than 0.5 m off. Captions go on top in the edit. `&slowLeave=700` shortens the slow motion after the look-alike peels off.
 
