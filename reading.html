@@ -1672,6 +1672,28 @@ layer.push({ sensor: 'vlm', tCapture, x, y, sigma: 0.05 }, nowMs);             /
 </table></div>
 <p>On the drone, real pixels halved the error of the simulated cameras (rewind 52 → 26 cm). On the thrown ball they made the filters <em>twice as bad</em>. The readings were precise and said so; the constant-velocity filter was badly wrong at every bounce and didn’t. So the gate threw away the correct readings after each bounce, because they disagreed with a confident wrong prediction. Knowing gravity and the floor, and admitting a little more uncertainty in the motion model, brings it back. Meanwhile dead reckoning, which only ever projects 40 ms ahead, was as good as anything without knowing any physics. <strong>The better the sensor, the more honest the motion model has to be about what it can’t predict.</strong></p>
 <p>You can watch this in the playground: in 3D, tick <em>Local camera reads real pixels</em> (or open <a href="./index.html?dims=3&amp;pixels">?dims=3&amp;pixels</a>). A picture-in-picture shows each frame the camera renders, with a loupe on the ball: a blob six or seven pixels across, which is all the distance estimate has to go on. Each reading in the room is drawn as a streak along the line of sight, two sigma each way.</p>
+<h3>A second camera</h3>
+<p>One camera measures direction to half a centimeter and distance to forty. A second camera, looking from the side, measures the first one’s distance as <em>its</em> direction. Each reading carries a covariance, long along its own line of sight, so combining them is the same weighted average the filter already does: each camera is trusted along the axes it sees well (<code>src/live/stereo3d.js</code>). Before they are combined, the two lines of sight must actually meet. For one ball they pass within a few millimeters of each other; for two different objects they almost never do. That check needs no motion model and no history.</p>
+<div class="tablewrap"><table>
+  <thead><tr><th>Error of one reading, 10–12 m from camera 1</th><th class="num">3D error</th></tr></thead>
+  <tbody>
+    <tr><td>camera 1 alone (near wall, distance from size)</td><td class="num">38.8 cm</td></tr>
+    <tr><td>camera 2 alone (side wall)</td><td class="num">78.6 cm</td></tr>
+    <tr><td>both, weighted by their covariances</td><td class="num"><strong>1.2 cm</strong></td></tr>
+  </tbody>
+</table></div>
+<p>Thirty times better, and the fused reading’s own sigma (1.1 cm) says so honestly. Both cameras see the ball 93% of the time; otherwise the one that sees it goes alone. In the closed loop (3 seeds × 60 s, the remote still simulated):</p>
+<div class="tablewrap"><table>
+  <thead><tr><th>Local camera from pixels</th><th class="num">Dead reckoning</th><th class="num">Rewind</th><th class="num">Adaptive</th></tr></thead>
+  <tbody>
+    <tr><td>drone, one camera</td><td class="num">30.3 cm</td><td class="num">25.8</td><td class="num">25.5</td></tr>
+    <tr><td>drone, two cameras</td><td class="num"><strong>8.6 cm</strong></td><td class="num">9.4</td><td class="num">9.4</td></tr>
+    <tr><td>thrown ball + physics, one camera</td><td class="num">46.8 cm</td><td class="num">45.1</td><td class="num">43.4</td></tr>
+    <tr><td>thrown ball + physics, two cameras</td><td class="num">25.7 cm</td><td class="num"><strong>20.3</strong></td><td class="num">20.4</td></tr>
+    <tr><td>thrown ball, no physics, two cameras</td><td class="num">25.7 cm</td><td class="num">147.6</td><td class="num">147.5</td></tr>
+  </tbody>
+</table></div>
+<p>The last row is the lesson of the thrown ball again, louder: with sharper readings, a filter that doesn’t know about bounces throws away even more of the truth. In the playground, tick <em>And a second camera, on the side wall</em> under real pixels (or open <a href="./index.html?dims=3&amp;pixels=2">?dims=3&amp;pixels=2</a>): both pictures show, and each camera’s line of sight to the ball is drawn in the room, crossing where the ball is.</p>
 <p class="aside">Not in 3D yet: the playground’s live GPU mode (the VLM, the scenery map, identity, the moving camera) and the perception and obstacle benches. The real GPU runs in 3D through <code>scripts/vision3d.mjs live</code>. They work on 2D pictures of a floor. <code>node scripts/bench.mjs throw</code> and <code>--3d</code> run the bench in 3D; the playground opens in 3D at <a href="./index.html?dims=3&amp;motion=throw&amp;gravity">?dims=3&amp;motion=throw&amp;gravity</a>.</p>
 
 <!-- 22 ----------------------------------------------------------------- -->
@@ -1699,7 +1721,7 @@ layer.push({ sensor: 'vlm', tCapture, x, y, sigma: 0.05 }, nowMs);             /
   <li><strong>A third opinion for the blind spot.</strong> A slow sensor that is consistently wrong can only be caught by an independent source. A second model, or a cheap per-object appearance model learned while identity is trusted, could be that third voice; the 3B and 7B disagree too often (section 19) to be it as they are.</li>
   <li><strong>A purity check that understands swaps.</strong> In a swap, the VLM’s corrections count against it. Telling a correction (votes that move to a new track and stay) from flip-flopping would win back most of what the mirror test still costs with an honest VLM.</li>
   <li><strong>Obstacles in 2-D, with a planner.</strong> The obstacle bench is a straight path where the robot can only wait. A planner that goes around, and obstacles that move, would change what a false stop costs.</li>
-  <li><strong>Identity in 3D.</strong> The real GPU now runs in 3D (section 21), but only on one ball. A look-alike that flies, and the VLM’s “which one” with its mirror test, would bring identity into 3D, where depth is the weak axis: two balls along the same line of sight look alike in direction and differ only in the coordinate the cameras measure worst.</li>
+  <li><strong>Identity in 3D.</strong> The real GPU now runs in 3D (section 21), but only on one ball. A look-alike that flies, and the VLM’s “which one” with its mirror test, would bring identity into 3D, where depth is the weak axis: two balls along the same line of sight look alike in direction and differ only in the coordinate one camera measures worst. A second camera’s lines-of-sight check should tell them apart without any history; that is worth measuring.</li>
   <li><strong>More seeds live.</strong> The live tables have 5–10 seeds per condition; the spread between seeds is still about as large as the differences between rules.</li>
 </ul>
 

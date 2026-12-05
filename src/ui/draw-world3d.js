@@ -63,26 +63,35 @@ export function createWorld3dRenderer(canvas) {
     ctx.globalAlpha = 0.8; ctx.fillText(`${D} m`, tick.x + 5, tick.y);
     ctx.globalAlpha = 0.6; ctx.fillText('drag to turn', 10, cssH - 10);
 
-    // Cameras (world.camera3d.pos, or a sensor's own pos).
+    // Cameras (world.camera3d.pos, or a sensor's own pos; world.camera3d2 when there is a second).
     const camAt = (name) => view.config.sensors[name]?.pos ?? view.config.world.camera3d?.pos ?? [W / 2, -1, 4];
     const cams = new Map();
-    for (const n of ['fast', 'slow']) if (view.config.sensors[n]?.enabled) cams.set(camAt(n).join(','), camAt(n));
-    for (const p of cams.values()) {
+    for (const n of ['fast', 'slow']) if (view.config.sensors[n]?.enabled) cams.set(camAt(n).join(','), { p: camAt(n), label: 'camera' });
+    if (pixels?.camB) cams.set(pixels.camB.pos.join(','), { p: pixels.camB.pos, label: 'camera 2' });
+    for (const { p, label } of cams.values()) {
       const q = P(p[0], p[1], p[2]);
       ctx.globalAlpha = 0.85; ctx.strokeStyle = c.ink; ctx.lineWidth = 1.2;
       ctx.strokeRect(q.x - 6, q.y - 4, 12, 8);
       ctx.beginPath(); ctx.moveTo(q.x + 6, q.y); ctx.lineTo(q.x + 11, q.y - 4); ctx.lineTo(q.x + 11, q.y + 4); ctx.closePath(); ctx.stroke();
-      ctx.globalAlpha = 0.6; ctx.fillStyle = c.ink2; ctx.fillText('camera', q.x - 18, q.y - 12);
+      ctx.globalAlpha = 0.6; ctx.fillStyle = c.ink2; ctx.fillText(label, q.x - 18, q.y - 12);
     }
 
-    // The pixel camera's field of view: a short pyramid along its four corner rays.
-    if (pixels?.cam) {
-      const pc = pixels.cam, o = P(...pc.pos), L = 0.7;
+    // The pixel cameras' fields of view (a short pyramid along the four corner rays), and each
+    // one's line of sight to the ball it found in its newest frame: with two, they cross there.
+    for (const [pc, det] of [[pixels?.cam, pixels?.last?.det], [pixels?.camB, pixels?.last?.detB]]) {
+      if (!pc) continue;
+      const o = P(...pc.pos), L = 0.7;
       const far = [[0, 0], [pc.widthPx, 0], [pc.widthPx, pc.heightPx], [0, pc.heightPx]]
         .map(([u, v]) => { const d = pc.ray(u, v); const k = L / dot(d, pc.forward); return P(pc.pos[0] + k * d[0], pc.pos[1] + k * d[1], pc.pos[2] + k * d[2]); });
-      ctx.lineWidth = 1; ctx.strokeStyle = c.ink2; ctx.globalAlpha = 0.5;
+      ctx.setLineDash([]); ctx.lineWidth = 1; ctx.strokeStyle = c.ink2; ctx.globalAlpha = 0.5;
       for (const h of far) line(ctx, o, h);
       ctx.beginPath(); far.forEach((h, i) => (i ? ctx.lineTo(h.x, h.y) : ctx.moveTo(h.x, h.y))); ctx.closePath(); ctx.stroke();
+      if (det) {
+        const d = pc.ray(det.u, det.v), k = det.rangeM + 1.5;
+        ctx.globalAlpha = 0.35; ctx.setLineDash([2, 3]);
+        line(ctx, o, P(pc.pos[0] + k * d[0], pc.pos[1] + k * d[1], pc.pos[2] + k * d[2]));
+        ctx.setLineDash([]);
+      }
     }
 
     // Trail, with its shadow.
@@ -187,28 +196,58 @@ export function createWorld3dRenderer(canvas) {
     ctx.globalAlpha = 1;
   }
 
-  // Picture-in-picture: the frame the local camera saw, top right, with what it found.
-  const pip = typeof document !== 'undefined' ? document.createElement('canvas') : null;
-  let pipT = null, pipImg = null;
-  function drawPip(ctx, c, view, { cam: pc, last, stats }, cssW) {
-    const fr = last.frame;
-    if (pipT !== last.t) {
-      pipT = last.t;
-      if (pip.width !== fr.width || pip.height !== fr.height) { pip.width = fr.width; pip.height = fr.height; pipImg = null; }
-      const pctx = pip.getContext('2d');
-      pipImg ??= pctx.createImageData(fr.width, fr.height);
-      const src = fr.data, dst = pipImg.data;
-      for (let i = 0, j = 0; i < src.length; i++, j += 4) { dst[j] = dst[j + 1] = dst[j + 2] = src[i]; dst[j + 3] = 255; }
-      pctx.putImageData(pipImg, 0, 0);
+  // Picture-in-picture: the frames the local camera(s) saw, top right, with what they found.
+  const pips = [0, 1].map(() => ({ canvas: typeof document !== 'undefined' ? document.createElement('canvas') : null, t: null, img: null }));
+  function drawPip(ctx, c, view, { cam, camB, last, stats }, cssW) {
+    const panes = [{ cam, frame: last.frame, det: last.det }];
+    if (camB && last.frameB) panes.push({ cam: camB, frame: last.frameB, det: last.detB });
+    const two = panes.length === 2;
+    const w = Math.round(two ? Math.min(240, Math.max(120, cssW * 0.24)) : Math.min(300, Math.max(130, cssW * 0.3)));
+    const x0 = cssW - w - 10;
+    let y0 = 10, h = 0;
+    panes.forEach((pn, i) => {
+      h = Math.round((w * pn.frame.height) / pn.frame.width);
+      drawPane(ctx, c, view, pn, pips[i], last.t, x0, y0, w, h, two ? `camera ${i + 1}` : null);
+      y0 += h + 6;
+    });
+    y0 -= 6;
+    // Caption: what was found, and how sure the reading is.
+    ctx.font = '11px Inter, system-ui, sans-serif'; ctx.textBaseline = 'top'; ctx.textAlign = 'right';
+    ctx.fillStyle = c.ink2; ctx.globalAlpha = 0.95;
+    const narrow = cssW < 600, r = last.reading, d = last.det ?? last.detB;
+    const sdOf = (x) => `±${(100 * longAxis(x.cov).sd).toFixed(0)} cm`;
+    let cap = narrow ? 'no ball found' : 'Local camera: no ball found', cap2 = '';
+    if (r?.nCams === 2) {
+      cap = narrow ? `fused: ${sdOf(r)}` : `Lines of sight meet within ${(100 * last.gap).toFixed(1)} cm: fused, ${sdOf(r)}`;
+      cap2 = `each alone: ${sdOf(last.det)} and ${sdOf(last.detB)}`;
+    } else if (r && d) {
+      const which = two ? `camera ${last.det ? 1 : 2} only: ` : '';
+      cap = narrow ? `${which}${d.rangeM.toFixed(1)} m ${sdOf(d)}` : `${which}ball ${(2 * d.rPx).toFixed(1)} px across, so ${d.rangeM.toFixed(1)} m away, ${sdOf(d)}`;
     }
-    const w = Math.round(Math.min(300, Math.max(130, cssW * 0.3))), h = Math.round((w * fr.height) / fr.width);
-    const x0 = cssW - w - 10, y0 = 10, s = w / fr.width;
+    if (!cap2 && stats?.frames) cap2 = `found in ${Math.round((100 * stats.found) / stats.frames)}% of frames`;
+    ctx.fillText(cap, x0 + w, y0 + 5);
+    if (!narrow && cap2) ctx.fillText(cap2, x0 + w, y0 + 19);
+    ctx.textAlign = 'left';
+  }
+
+  function drawPane(ctx, c, view, { cam: pc, frame: fr, det: d }, cache, t, x0, y0, w, h, label) {
+    const pip = cache.canvas;
+    if (cache.t !== t) {
+      cache.t = t;
+      if (pip.width !== fr.width || pip.height !== fr.height) { pip.width = fr.width; pip.height = fr.height; cache.img = null; }
+      const pctx = pip.getContext('2d');
+      cache.img ??= pctx.createImageData(fr.width, fr.height);
+      const src = fr.data, dst = cache.img.data;
+      for (let i = 0, j = 0; i < src.length; i++, j += 4) { dst[j] = dst[j + 1] = dst[j + 2] = src[i]; dst[j + 3] = 255; }
+      pctx.putImageData(cache.img, 0, 0);
+    }
+    const s = w / fr.width;
     ctx.globalAlpha = 1; ctx.setLineDash([]);
     ctx.drawImage(pip, x0, y0, w, h);
     ctx.strokeStyle = c.line; ctx.lineWidth = 1; ctx.strokeRect(x0 - 0.5, y0 - 0.5, w + 1, h + 1);
     ctx.save();
     ctx.beginPath(); ctx.rect(x0, y0, w, h); ctx.clip();
-    // The active estimate, where the camera would see it now: a small cross.
+    // The active estimate, where this camera would see it now: a small cross.
     const e = view.est[view.config.active];
     if (e) {
       const q = pc.project([e.x, e.y, e.z ?? 0]);
@@ -217,13 +256,13 @@ export function createWorld3dRenderer(canvas) {
         haloed(ctx, () => { ctx.beginPath(); ctx.moveTo(ex - k, ey); ctx.lineTo(ex + k, ey); ctx.moveTo(ex, ey - k); ctx.lineTo(ex, ey + k); ctx.stroke(); }, 1.2);
       }
     }
-    const d = last.det;
     if (d) {
       const dx = x0 + d.u * s, dy = y0 + d.v * s, r = Math.max(5, d.rPx * s + 4);
       haloed(ctx, () => { ctx.beginPath(); ctx.arc(dx, dy, r, 0, Math.PI * 2); ctx.stroke(); }, 1.4);
     }
     ctx.restore();
-    // A loupe on the blob, pixel for pixel: the whole distance estimate comes from its size.
+    ctx.font = '10px Inter, system-ui, sans-serif'; ctx.textBaseline = 'top';
+    // A loupe on the blob, pixel for pixel: a single camera's distance comes from its size alone.
     if (d) {
       const n = 21, z = Math.round(Math.min(5, Math.max(3, (h * 0.42) / n))), L = n * z;
       const sx = Math.round(d.u - n / 2), sy = Math.round(d.v - n / 2);
@@ -232,22 +271,14 @@ export function createWorld3dRenderer(canvas) {
       ctx.drawImage(pip, sx, sy, n, n, lx, ly, L, L);
       ctx.imageSmoothingEnabled = true;
       ctx.globalAlpha = 1; ctx.strokeStyle = '#111'; ctx.lineWidth = 1; ctx.strokeRect(lx - 0.5, ly - 0.5, L + 1, L + 1);
-      ctx.font = '10px Inter, system-ui, sans-serif'; ctx.textBaseline = 'top';
       ctx.fillStyle = 'rgba(0,0,0,0.55)'; ctx.fillRect(lx, ly, 22, 13);
-      ctx.fillStyle = '#fff'; ctx.fillText(`\u00d7${z}`, lx + 3, ly + 1.5);
+      ctx.fillStyle = '#fff'; ctx.fillText(`×${z}`, lx + 3, ly + 1.5);
     }
-    // Caption under the picture: what was found, and how sure it is of the distance.
-    ctx.font = '11px Inter, system-ui, sans-serif'; ctx.textBaseline = 'top'; ctx.textAlign = 'right';
-    ctx.fillStyle = c.ink2; ctx.globalAlpha = 0.95;
-    let cap = 'Local camera: no ball found';
-    if (d) {
-      const ax = longAxis(d.cov);
-      cap = cssW < 600 ? `${(2 * d.rPx).toFixed(1)} px: ${d.rangeM.toFixed(1)} m \u00b1${(100 * ax.sd).toFixed(0)} cm`
-        : `Ball ${(2 * d.rPx).toFixed(1)} px across, so ${d.rangeM.toFixed(1)} m away, \u00b1${(100 * ax.sd).toFixed(0)} cm`;
-    } else if (cssW < 600) cap = 'no ball found';
-    ctx.fillText(cap, x0 + w, y0 + h + 5);
-    if (stats?.frames && cssW >= 600) ctx.fillText(`found in ${Math.round((100 * stats.found) / stats.frames)}% of frames`, x0 + w, y0 + h + 19);
-    ctx.textAlign = 'left';
+    if (label) {
+      const tw = ctx.measureText(label).width + 8;
+      ctx.globalAlpha = 1; ctx.fillStyle = 'rgba(0,0,0,0.55)'; ctx.fillRect(x0 + w - tw, y0, tw, 14);
+      ctx.fillStyle = '#fff'; ctx.fillText(label, x0 + w - tw + 4, y0 + 2);
+    }
   }
 
   /** Canvas pixel -> the point on the floor under it (z = 0), for 'pointer' motion. */

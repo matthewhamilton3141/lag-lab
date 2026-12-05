@@ -36,11 +36,14 @@ export function background3d(cam, world) {
         const tt = (value - cam.pos[axis]) / dd;
         if (!(tt > 1e-6 && tt < t)) return;
         const p = [cam.pos[0] + tt * dir[0], cam.pos[1] + tt * dir[1], cam.pos[2] + tt * dir[2]];
-        if (p[0] < -1e-6 || p[0] > Wm + 1e-6 || p[1] < -1.5 || p[1] > Hm + 1e-6 || p[2] < -1e-6 || p[2] > Dm + 1e-6) return;
+        if (p[0] < -1.5 || p[0] > Wm + 1.5 || p[1] < -1.5 || p[1] > Hm + 1e-6 || p[2] < -1e-6 || p[2] > Dm + 1e-6) return;
         t = tt; kind = k; hit = p;
       };
+      // A camera mounted just outside a wall (x < 0, x > W, y > H) looks through it.
       tryPlane(2, 0, 'floor'); tryPlane(2, Dm, 'ceiling');
-      tryPlane(0, 0, 'wall'); tryPlane(0, Wm, 'wall'); tryPlane(1, Hm, 'wall');
+      if (cam.pos[0] >= 0) tryPlane(0, 0, 'wall');
+      if (cam.pos[0] <= Wm) tryPlane(0, Wm, 'wall');
+      if (cam.pos[1] <= Hm) tryPlane(1, Hm, 'wall');
       let g = WALL_GRAY;
       if (kind === 'floor') {
         g = FLOOR.base + FLOOR.noiseAmp * 0.5 * (Math.sin(hit[0] * 1.3) * Math.cos(hit[1] * 1.1));

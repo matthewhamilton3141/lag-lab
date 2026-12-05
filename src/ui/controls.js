@@ -1,7 +1,7 @@
 // Builds the control panel and binds every input to world.setConfig.
 import { ESTIMATORS, DEFAULTS } from '../contracts.js';
 import { swatch } from './style.js';
-import { WIDE_CAMERA3D } from '../live/pixels3d.js';
+import { WIDE_CAMERA3D, SIDE_CAMERA3D } from '../live/pixels3d.js';
 import { CAMERA3D_DEFAULTS } from '../live/camera3d.js';
 import { PERCEPTION_SWITCHES, perceptionState, perceptionPatch, normalizePerception, perceptionAvailability } from './perception.js';
 
@@ -128,10 +128,13 @@ export function buildControls({ world, getConfig, onActive, onCompare, onRestart
   const FLOOR = { z: 0.11, restitution: 0.6, roll: 0.85 };
   const pixelsRow = document.getElementById('pixels-row');
   const pixels = document.getElementById('pixels3d');
+  const stereoRow = document.getElementById('stereo-row');
+  const stereo = document.getElementById('stereo3d');
   const applyDims = (d) => {
     dims.value = String(d);
     gravityRow.hidden = d !== 3;
     pixelsRow.hidden = d !== 3;
+    stereoRow.hidden = d !== 3 || !pixels.checked;
     document.getElementById('dims-note').hidden = d !== 3;
     throwOpt.disabled = d !== 3;
     const liveGroup = document.getElementById('live');
@@ -142,7 +145,7 @@ export function buildControls({ world, getConfig, onActive, onCompare, onRestart
   dims.addEventListener('change', () => {
     const d = Number(dims.value);
     const p = { world: { dims: d } };
-    if (d !== 3 && pixels.checked) { pixels.checked = false; Object.assign(p, pixelsPatch(false)); liveSetters.fast?.(false); }
+    if (d !== 3 && pixels.checked) { pixels.checked = false; stereo.checked = false; Object.assign(p, pixelsPatch(false)); liveSetters.fast?.(false); }
     if (d !== 3 && getConfig().target.motion === 'throw') {
       Object.assign(p, { target: { motion: 'wander' }, estimators: { maxSpeedMps: DEFAULTS.estimators.maxSpeedMps } });
       motion.value = 'wander'; applyMotion('wander');
@@ -158,19 +161,30 @@ export function buildControls({ world, getConfig, onActive, onCompare, onRestart
   });
   // Real pixels (3D only): the local sensor becomes the rendered camera + blob detector
   // (src/live/pixels3d.js, driven from main.js), mounted high and wide so it sees the room.
-  const pixelsPatch = (on) => ({
-    world: { camera3d: on ? WIDE_CAMERA3D : { ...DEFAULTS.world.camera3d, lookAt: CAMERA3D_DEFAULTS.lookAt, hfovDeg: CAMERA3D_DEFAULTS.hfovDeg } },
+  // A second camera (world.camera3d2): the two readings are fused where their lines of sight meet.
+  const pixelsPatch = (on, two = false) => ({
+    world: {
+      camera3d: on ? WIDE_CAMERA3D : { ...DEFAULTS.world.camera3d, lookAt: CAMERA3D_DEFAULTS.lookAt, hfovDeg: CAMERA3D_DEFAULTS.hfovDeg },
+      camera3d2: on && two ? SIDE_CAMERA3D : null,
+    },
     sensors: { fast: { source: on ? 'live' : 'sim' } },
   });
   pixels.checked = cfg.world.dims === 3 && cfg.sensors.fast?.source === 'live';
+  stereo.checked = pixels.checked && Boolean(cfg.world.camera3d2);
+  stereoRow.hidden = !pixels.checked;
   pixels.addEventListener('change', () => {
-    world.setConfig(pixelsPatch(pixels.checked));
+    if (!pixels.checked) stereo.checked = false;
+    stereoRow.hidden = !pixels.checked;
+    world.setConfig(pixelsPatch(pixels.checked, stereo.checked));
     liveSetters.fast?.(pixels.checked);
     onRestart();
   });
+  stereo.addEventListener('change', () => { world.setConfig(pixelsPatch(true, stereo.checked)); onRestart(); });
   syncers.push((c) => {
     applyDims(c.world.dims); gravity.checked = c.estimators.gravity > 0;
     pixels.checked = c.world.dims === 3 && c.sensors.fast?.source === 'live';
+    stereo.checked = pixels.checked && Boolean(c.world.camera3d2);
+    stereoRow.hidden = c.world.dims !== 3 || !pixels.checked;
   });
   const speed = slider({
     label: 'Speed', min: 0.5, max: 6, step: 0.1, value: cfg.target.speed, fmt: (v) => `${v.toFixed(1)} m/s`,

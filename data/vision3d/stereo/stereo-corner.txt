@@ -1,0 +1,13 @@
+
+Two cameras: A {"pos":[10,-1,6],"lookAt":[10,5,0],"hfovDeg":120}, B {"pos":[21,-1,6],"lookAt":[8,7,0],"hfovDeg":100}
+3000 random balls: both cameras find it 95%, only A 0%, only B 5%, neither 0%
+gap between the two lines of sight: median 0.4 cm, 99th pct 2.3 cm
+3D error, cm RMS, balls both cameras found, by range from A:
+range m      n   A alone   B alone   fused   rays only   fused claims
+ 2-4        43       7.4      36.0       0.5       0.5          0.5
+ 4-6       260      12.6      49.3       0.8       0.8          0.8
+ 6-8       473      18.0      57.3       1.1       1.1          1.0
+ 8-10      667      26.7      77.0       1.4       1.4          1.3
+10-12      759      38.8      83.2       1.8       1.8          1.5
+12-14      543      50.7      90.5       2.1       2.0          1.8
+14-16       93      67.1     121.7       2.4       2.4          2.2

@@ -99,3 +99,36 @@ test("the browser's table noise is the same size as the exact noise", async () =
   const sd = (g) => { let s = 0; for (let i = 0; i < g.data.length; i++) s += (g.data[i] - flat.data[i]) ** 2; return Math.sqrt(s / g.data.length); };
   assert.ok(Math.abs(sd(a) - sd(b)) < 0.15, `${sd(a)} vs ${sd(b)}`);
 });
+
+test('two cameras: lines of sight that cross give a gap of zero there; fusing two long readings makes a small one', async () => {
+  const { fuse3d, rayGap } = await import('../src/live/stereo3d.js');
+  const ball = { x: 8, y: 5, z: 2 };
+  const A = [10, -1, 6], B = [21, 6, 6];
+  // Each camera: the ball 40 cm too far along its own line of sight, sure across it (1 cm), not along it (50 cm).
+  const reading = (cam) => {
+    const d = [ball.x - cam[0], ball.y - cam[1], ball.z - cam[2]], n = Math.hypot(...d), u = d.map((v) => v / n);
+    const cov = [0, 1, 2].map((i) => [0, 1, 2].map((j) => (i === j ? 1e-4 : 0) + (0.25 - 1e-4) * u[i] * u[j]));
+    return { x: ball.x + 0.4 * u[0], y: ball.y + 0.4 * u[1], z: ball.z + 0.4 * u[2], cov };
+  };
+  const a = reading(A), b = reading(B);
+  const g = rayGap(A, a, B, b);
+  assert.ok(g.gapM < 1e-9 && Math.hypot(g.mid[0] - 8, g.mid[1] - 5, g.mid[2] - 2) < 1e-9);
+  const f = fuse3d([a, b]);
+  assert.ok(Math.hypot(f.x - 8, f.y - 5, f.z - 2) < 0.02, JSON.stringify(f));
+  assert.ok(f.cov[0][0] + f.cov[1][1] + f.cov[2][2] < 0.002 && f.nCams === 2);
+  // Two different objects: the lines of sight miss each other by about the offset.
+  const other = { ...b, z: b.z + 1 };
+  assert.ok(rayGap(A, a, B, other).gapM > 0.5);
+});
+
+test('the pixel camera with a second camera: fused readings, the filter within a few centimeters', async () => {
+  const { createPixels3d, WIDE_CAMERA3D, SIDE_CAMERA3D } = await import('../src/live/pixels3d.js');
+  const w = createWorld({ seed: 2, world: { dims: 3, camera3d: WIDE_CAMERA3D, camera3d2: SIDE_CAMERA3D }, sensors: { fast: { source: 'live' }, slow: { enabled: false } } });
+  const px = createPixels3d({ world: w, noise: 'table' });
+  const errs = [];
+  for (let i = 0; i < 400; i++) { w.step(); px.tick(); if (i > 150) errs.push(w.view().err.rewind); }
+  const st = px.stats();
+  assert.ok(st.both / st.frames > 0.8 && st.apart === 0, JSON.stringify(st));
+  const rms = Math.sqrt(errs.reduce((s, e) => s + e * e, 0) / errs.length);
+  assert.ok(rms < 0.08, `rewind rms ${rms} m`);
+});

@@ -42,6 +42,9 @@ src/sim/estimators/     the seven strategies (rewind, adaptive, delayed and the 
                         are re-exported from packages/lag-layer)
 packages/lag-layer/     the latency layer as a dependency-free package: estimators, identity,
                         pose history
+src/live/               real pixels: the 2D live driver, and in 3D the pinhole camera, rendered
+                        room, blob/box -> 3D reading, two-camera fusion (camera3d, scene3d,
+                        detect3d, stereo3d, pixels3d)
 src/ui/                 canvas playground + error chart
 reading.html            the long-form explainer
 test/                   node:test suites
@@ -708,6 +711,33 @@ The live numbers match the offline ones, so the simulated remote was a fair stan
 - **Better readings make a better estimate on the drone**, about twice as good as with the simulated cameras (rewind 52 -> 26 cm), live as offline.
 - **On the thrown ball, better readings made the filters twice as bad.** The pixel readings are precise and say so. A constant-velocity filter is badly wrong at every bounce and doesn't say so (accelNoise 4, against a ball whose velocity flips in one tick). So after each bounce, correct readings look impossible and the gate throws them away, and the filter coasts until the remote's persistence pulls it back. The simulated camera's depth noise had hidden this: its readings were vague enough to pass. Turning the gate off (offline, 4 m camera) brought the throw back to 63 cm but hurt the drone (42 -> 63), where the gate earns its keep. What works for both is a motion model that is honest about what it can't predict: gravity and the floor for what is known, more process noise for what isn't. With a better sensor, the model's own error has to be stated too.
 - **With a good, fast local camera, dead reckoning is as good as anything on the thrown ball** (46 cm). It projects only 40 ms from a line fit through the last quarter second, so it never trusts a model long enough to be wrong by much. Rewind and adaptive only match it once they know the physics. The ladder of section 4 assumed a noisy fast sensor; with a precise one, the simplest predictor that respects capture times is already close.
+
+### A second camera
+
+One camera measures direction to half a centimeter and distance to forty. A second one on the side wall (`SIDE_CAMERA3D` in `src/live/pixels3d.js`: 6 m up, 110°, `world.camera3d2`) measures the first one's distance as its direction. `src/live/stereo3d.js` fuses the two readings by their covariances (information-weighted, so each camera counts along the axes it sees well), but only if their lines of sight pass within 30 cm of each other (`rayGap`); otherwise, or when only one camera finds the ball, one reading goes alone.
+
+**Where to mount it** (`vision3d.mjs stereo-calib --camB '{json}'`, 3000 random balls, error of one reading at 10-12 m from camera 1; `data/vision3d/stereo/`):
+
+| Camera 2 | Both see it | Camera 1 alone | Camera 2 alone | Fused | Rays only (size ignored) | Fused claims |
+|---|---|---|---|---|---|---|
+| side wall, 5 m up, 90° | 91% | 39.2 cm | 52.5 cm | 0.9 cm | 0.9 cm | 0.9 cm |
+| side wall, 5 m up, 120° | 86% | 39.5 | 87.8 | 1.3 | 1.3 | 1.1 |
+| **side wall, 6 m up, 110° (chosen)** | **93%** | 38.8 | 78.6 | **1.2** | 1.2 | 1.1 |
+| near corner, 100° | 95% | 38.8 | 83.2 | 1.8 | 1.8 | 1.5 |
+
+The two lines of sight pass a median 0.4 cm apart (99th percentile 2.1 cm). Fusing is thirty times better than either camera, the fused sigma is honest, and size hardly matters any more (rays alone do as well). The chosen mount trades a little sharpness for coverage.
+
+**Closed loop** (`vision3d.mjs loop --patch '{"world":{"camera3d2":...}}'`, local from pixels, remote simulated, 3 seeds x 60 s, rmse cm):
+
+| | Newest | Dead reckoning | Rewind | Adaptive |
+|---|---|---|---|---|
+| wander, one camera | 44.9 | 30.3 | 25.8 | 25.5 |
+| wander, two cameras | 35.9 | **8.6** | 9.4 | 9.4 |
+| throw + physics, one camera | 63.9 | 46.8 | 45.1 | 43.4 |
+| throw + physics, two cameras | 52.8 | 25.7 | **20.3** | 20.4 |
+| throw, no physics, two cameras | 52.8 | 25.7 | 147.6 | 147.5 |
+
+A drone tracked to 9 cm through a 40 ms local camera and a 220 ms remote. Newest arrival stays high because every remote answer, 220 ms stale, yanks it back. The last row is the thrown ball's lesson again, louder: the sharper the readings, the more a filter that doesn't know about bounces throws away. In the playground, "And a second camera, on the side wall" appears under real pixels; `/?dims=3&pixels=2` opens with both.
 
 Not in 3D yet: the playground's live GPU mode (its local camera does read pixels in 3D) and `split-brain.mjs` (with the VLM, the scenery map, identity and the moving camera), the perception bench and the obstacle bench. They work on 2D pictures of a floor. In 3D, the real GPU runs through `scripts/vision3d.mjs live` only.
 

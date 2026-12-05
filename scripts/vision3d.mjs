@@ -17,6 +17,11 @@
 //     and the REMOTE from the real GPU model: frames sent as PNG at the slow sensor's rate
 //     (one in flight at a time), each answer's best box turned into a 3D reading by size
 //     (fromBox) and injected when it really arrives.
+//   node scripts/vision3d.mjs stereo-calib [--n 3000] [--camB '{"pos":[21,6,6],"lookAt":[9,6,0],"hfovDeg":110}']
+//     A second camera (src/live/stereo3d.js): random balls in the room, seen by the wide camera
+//     and by camera B. Coverage (both / one / neither), and the 3D error of one camera alone
+//     (distance from size), of the two fused by their covariances, and of the rays alone
+//     (triangulated, size ignored), by range from the first camera.
 //   node scripts/vision3d.mjs loop [motion] [--seeds 1,2,3] [--seconds 60] [--patch '{json}']
 //     Closed loop: the 3D world with the LOCAL sensor replaced by rendered frames + the
 //     detector (40 ms late, like the sim's), the remote still simulated. Every estimator,
@@ -28,7 +33,8 @@ import { detect3d, fromBlob, fromBox, DETECT3D_DEFAULTS } from '../src/live/dete
 import { writeFileSync } from 'node:fs';
 import { encodeGrayPng } from '../src/live/png.js';
 import { createWorld } from '../src/sim/world.js';
-import { createPixels3d, WIDE_CAMERA3D } from '../src/live/pixels3d.js';
+import { createPixels3d, WIDE_CAMERA3D, SIDE_CAMERA3D } from '../src/live/pixels3d.js';
+import { fuse3d, rayGap } from '../src/live/stereo3d.js';
 import { createSchedule } from '../src/sim/sensors.js';
 import { DEFAULTS, ESTIMATORS, mergeConfig } from '../src/contracts.js';
 import { makeRng, streamFor } from '../src/sim/rng.js';
@@ -47,6 +53,7 @@ const CAM_CFG = mergeConfig(DEFAULTS, WIDE);
 if (mode === 'calib') calib();
 else if (mode === 'loop') loop();
 else if (mode === 'remote-calib') await remoteCalib();
+else if (mode === 'stereo-calib') stereoCalib();
 else if (mode === 'live') await live();
 else throw new Error('usage: vision3d.mjs calib | remote-calib | loop [motion]');
 
@@ -165,6 +172,47 @@ function calib() {
     if (!s.n) continue;
     const mid = k + 1;
     console.log(`${String(k).padStart(2)}-${String(k + 2).padEnd(3)} ${String(s.n).padStart(5)} ${(100 * Math.sqrt(s.lat2 / s.n)).toFixed(1).padStart(7)} ${(100 * Math.sqrt(s.dep2 / s.n)).toFixed(1).padStart(7)} ${(100 * s.depBias / s.n).toFixed(1).padStart(10)} ${(100 * s.pred / s.n).toFixed(1).padStart(13)} ${(100 * sim(mid)).toFixed(1).padStart(13)}`);
+  }
+}
+
+function stereoCalib() {
+  const n = Number(opt('--n', 3000));
+  const A = camFor(CAM_CFG);
+  const bCfg = JSON.parse(opt('--camB', JSON.stringify(SIDE_CAMERA3D)));
+  const B = createPinhole({ pos: bCfg.pos, lookAt: bCfg.lookAt, hfovDeg: bCfg.hfovDeg });
+  const rng = makeRng(43);
+  const inView = (cam, b) => { const p = cam.project(b); return p.depth > 0 && p.u >= 4 && p.u <= cam.widthPx - 4 && p.v >= 4 && p.v <= cam.heightPx - 4; };
+  const cover = { both: 0, a: 0, b: 0, none: 0 };
+  const bins = new Map();
+  const gaps = [];
+  for (let i = 0; i < n; i++) {
+    const b = { x: 1 + rng.next() * 18, y: 1 + rng.next() * 10, z: BALL3D.radiusM + rng.next() * 5 };
+    const da = inView(A, b) ? detect3d(renderFrame3d({ cam: A, world: WORLD, ball: b, t: i }), A, { radiusM: BALL3D.radiusM, hint: b }) : null;
+    const db = inView(B, b) ? detect3d(renderFrame3d({ cam: B, world: WORLD, ball: b, t: i + 7919 }), B, { radiusM: BALL3D.radiusM, hint: b }) : null;
+    cover[da && db ? 'both' : da ? 'a' : db ? 'b' : 'none']++;
+    if (!da || !db) continue;
+    const err = (r) => Math.hypot(r.x - b.x, r.y - b.y, r.z - b.z);
+    const f = fuse3d([da, db]);
+    const g = rayGap(A.pos, da, B.pos, db);
+    gaps.push(g.gapM);
+    const range = Math.hypot(b.x - A.pos[0], b.y - A.pos[1], b.z - A.pos[2]);
+    const key = Math.min(14, Math.floor(range / 2) * 2);
+    if (!bins.has(key)) bins.set(key, { n: 0, a: 0, b: 0, f: 0, ray: 0, claim: 0 });
+    const s = bins.get(key);
+    s.n++; s.a += err(da) ** 2; s.b += err(db) ** 2; s.f += err(f) ** 2;
+    s.ray += Math.hypot(g.mid[0] - b.x, g.mid[1] - b.y, g.mid[2] - b.z) ** 2;
+    s.claim += f.cov[0][0] + f.cov[1][1] + f.cov[2][2];
+  }
+  const pct = (k) => `${((100 * cover[k]) / n).toFixed(0)}%`;
+  gaps.sort((x, y) => x - y);
+  console.log(`\nTwo cameras: A ${JSON.stringify(WIDE_CAMERA3D)}, B ${JSON.stringify(bCfg)}`);
+  console.log(`${n} random balls: both cameras find it ${pct('both')}, only A ${pct('a')}, only B ${pct('b')}, neither ${pct('none')}`);
+  console.log(`gap between the two lines of sight: median ${(100 * gaps[gaps.length >> 1]).toFixed(1)} cm, 99th pct ${(100 * gaps[Math.floor(gaps.length * 0.99)]).toFixed(1)} cm`);
+  console.log('3D error, cm RMS, balls both cameras found, by range from A:');
+  console.log('range m      n   A alone   B alone   fused   rays only   fused claims');
+  for (const k of [...bins.keys()].sort((x, y) => x - y)) {
+    const s = bins.get(k), r = (v) => (100 * Math.sqrt(v / s.n)).toFixed(1).padStart(8);
+    console.log(`${String(k).padStart(2)}-${String(k + 2).padEnd(3)} ${String(s.n).padStart(7)}  ${r(s.a)}  ${r(s.b)}  ${r(s.f)}  ${r(s.ray)}     ${r(s.claim)}`);
   }
 }
 

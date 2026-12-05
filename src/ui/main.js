@@ -12,7 +12,7 @@ import { buildControls } from './controls.js';
 import { invalidateTheme } from './style.js';
 import { buildLivePanel } from './live.js';
 import { PROTOCOL } from '../live/protocol.js';
-import { createPixels3d } from '../live/pixels3d.js';
+import { createPixels3d, pixelsKey } from '../live/pixels3d.js';
 
 const params = new URLSearchParams(location.search);
 const SMOKE = params.has('smoke');
@@ -32,14 +32,14 @@ async function boot() {
   setupTheme();
   const mod = await import('../sim/world.js');
   if (typeof mod.createWorld !== 'function') throw new Error('world.js has no createWorld export');
-  // ?dims=3&motion=throw&gravity&pixels: start in 3D (links from the reading page use these).
+  // ?dims=3&motion=throw&gravity&pixels (pixels=2: two cameras): start in 3D (links from the reading page use these).
   const start = {};
   if (params.get('dims') === '3') start.world = { dims: 3 };
   if (params.get('motion')) start.target = { motion: params.get('motion') };
   if (start.target?.motion === 'throw') start.estimators = { maxSpeedMps: 12 };
   if (params.has('pixels') && start.world) {
-    const { WIDE_CAMERA3D } = await import('../live/pixels3d.js');
-    Object.assign(start.world, { camera3d: WIDE_CAMERA3D });
+    const { WIDE_CAMERA3D, SIDE_CAMERA3D } = await import('../live/pixels3d.js');
+    Object.assign(start.world, { camera3d: WIDE_CAMERA3D }, params.get('pixels') === '2' ? { camera3d2: SIDE_CAMERA3D } : {});
     start.sensors = { fast: { source: 'live' } };
   }
   if (params.has('gravity')) start.estimators = { ...start.estimators, gravity: 9.81, floor: { z: 0.11, restitution: 0.6, roll: 0.85 } };
@@ -69,12 +69,11 @@ async function boot() {
   function tickPixels() {
     const v = world.peek();
     if (v.config.sensors.fast?.source !== 'live') { px = null; return; }
-    const key = JSON.stringify(v.config.world.camera3d ?? {});
-    if (!px || px.camKey !== key || v.t < pxT) px = createPixels3d({ world, noise: 'table' });
+    if (!px || px.camKey !== pixelsKey(v.config) || v.t < pxT) px = createPixels3d({ world, noise: 'table' });
     pxT = v.t;
     px.tick();
   }
-  const pixelsView = () => (px ? { cam: px.cam, last: px.last(), stats: px.stats(), pending: px.pending() } : null);
+  const pixelsView = () => (px ? { cam: px.cam, camB: px.camB, last: px.last(), stats: px.stats(), pending: px.pending() } : null);
   const remoteParam = params.get('remote');
   live = buildLivePanel({
     world, controls,
@@ -349,6 +348,14 @@ function smoke(world, render, step, pixelStats) {
       const st = pixelStats();
       if (!(st?.found > 0)) problems.push(`pixel camera found nothing (${JSON.stringify(st)})`);
       if (!view.recent.some((m) => m.sensor === 'fast' && Number.isFinite(m.z) && m.cov)) problems.push('no pixel reading reached the world');
+      const two = document.getElementById('stereo3d');
+      if (!two || two.closest('[hidden]')) problems.push('second-camera switch missing or hidden with pixels on');
+      else {
+        two.checked = true; two.dispatchEvent(new Event('change'));
+        for (let i = 0; i < 60; i++) step();
+        render(true);
+        if (!(pixelStats()?.both > 0)) problems.push(`two cameras never fused (${JSON.stringify(pixelStats())})`);
+      }
       pix.checked = false; pix.dispatchEvent(new Event('change'));
       if (world.view().config.sensors.fast.source !== 'sim') problems.push('pixels off did not restore the simulated sensor');
     }
