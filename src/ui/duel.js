@@ -3,7 +3,10 @@
 // cameras differ. Readings that land on the look-alike are red, as is the robot's error once it
 // is pulled off; the newest cloud answer is labeled with its age.
 //   ?seed=<n> (default 2)  ?at=<ms> start time (default 4000, the first pass ~2.5 s in)
-//   ?yaw ?pitch the view  ?twin=0 no look-alike  ?theme=light  ?slow=<rate> during the pass (default 0.4; 1: none)  ?record frames stepped from outside (scripts/record.mjs)
+//   ?yaw ?pitch the view  ?twin=0 no look-alike  ?theme=light  ?slow=<rate> during the pass (default 0.4; 1: none)
+//   ?slowLeave=<ms> of sim kept slow after it peels off (default 1500)
+//   ?clean for a video seen on a phone: no headers, pictures or small labels, the view follows the
+//   action (?zoom, default 2.4). Captions go on top in the edit.  ?record frames stepped from outside (scripts/record.mjs)
 import { createWorld } from '../sim/world.js';
 import { createPixels3d, WIDE_CAMERA3D, SIDE_CAMERA3D } from '../live/pixels3d.js';
 import { createWorld3dRenderer } from './draw-world3d.js';
@@ -20,6 +23,10 @@ if (params.get('theme') === 'light') document.documentElement.dataset.theme = 'l
 const SPAN_MS = 8000, TOP_M = 2, BAD_M = 0.5;
 const num = (k, d) => (params.has(k) && Number.isFinite(Number(params.get(k))) ? Number(params.get(k)) : d);
 const SLOW = Math.min(1, Math.max(0.05, num('slow', 0.4)));
+const SLOW_LEAVE = num('slowLeave', 1500);
+const CLEAN = params.has('clean'), ZOOM = num('zoom', 2.4);
+if (CLEAN) document.body.classList.add('clean');
+let focus = null, focusT = null; // clean: the view's center, easing after the target
 const VIEW = { yaw: num('yaw', 1.75), pitch: num('pitch', 1.0) }; // from behind the far wall: the pass is near, the cameras across the top
 const sides = [false, true].map((two, i) => {
   const world = createWorld({
@@ -60,12 +67,19 @@ const LINES = {
 
 function render() {
   const c = theme();
+  if (CLEAN) { // ease toward the target, ~0.8 s behind, so the view glides instead of jerking
+    const pk = sides[0].world.peek(), tr = [pk.truth.x, pk.truth.y, pk.truth.z ?? 0];
+    const k = focusT === null ? 1 : 1 - Math.exp(-Math.max(0, pk.t - focusT) / 800);
+    focus = focus ? focus.map((v, j) => v + (tr[j] - v) * k) : tr;
+    focusT = pk.t;
+  }
   for (const s of sides) {
     const v = s.world.view();
     const wrap = $(`w${s.i}`).parentElement;
     s.R.draw(v, {
       pixels: { cam: s.px.cam, camB: s.px.camB, decoy: s.px.decoy(), last: s.px.last(), stats: s.px.stats(), pending: s.px.pending(), wrongSet: s.px.wrong() },
-      height: wrap.clientHeight, pipAt: 'bottom', fitExtra: [SIDE_CAMERA3D.pos], story: true,
+      height: wrap.clientHeight, pipAt: CLEAN ? 'none' : 'bottom', fitExtra: [SIDE_CAMERA3D.pos], story: true,
+      clean: CLEAN, focus: CLEAN ? focus : null, zoom: ZOOM,
     });
     const now = s.errs.at(-1)?.e ?? 0;
     const el = $(`e${s.i}`);
@@ -78,7 +92,7 @@ function render() {
   if (pass.done) [a, b] = [`One camera was pulled ${fmt(sides[0].worst)} off. Two cameras: never more than ${fmt(sides[1].worst)}.`,
     'Two lines of sight only cross at the real ball. The late cloud AI says which ball is the target; the cameras say exactly where.'];
   const slow = rate() < 1 ? `  ·  slow motion ${rate()}×` : '';
-  $('n1').textContent = a; $('n2').textContent = b + slow;
+  $('n1').textContent = CLEAN ? '' : a; $('n2').textContent = CLEAN ? '' : b + slow;
 }
 
 /** Sim speed: slowed while the look-alike hides and for 1.5 s after it peels off. */
@@ -86,7 +100,7 @@ function rate() {
   if (SLOW >= 1 || !twin || pass.done || !pass.on) return 1;
   const ph = sides[0].px.last()?.decoyPhase;
   if (ph === 'escort') return SLOW;
-  if (ph === 'leave' && sides[0].world.peek().t - pass.tLeave < 1500) return SLOW;
+  if (ph === 'leave' && sides[0].world.peek().t - pass.tLeave < SLOW_LEAVE) return SLOW;
   return 1;
 }
 

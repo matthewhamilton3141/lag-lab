@@ -19,7 +19,7 @@ export function createWorld3dRenderer(canvas, view0 = VIEW0) {
   let proj = null; // the last projection, for toMeters
 
   // tight: fit the floor and the cameras, not the ceiling's far corners (a closer view, for demo).
-  function setup(view, cssW, cssH, extra = [], tight = false) {
+  function setup(view, cssW, cssH, extra = [], tight = false, focus = null, zoom = 1) {
     const { width: W, height: H, depth: D } = view.config.world;
     const C = [W / 2, H / 2, D * 0.3];
     const R = Math.max(W, H) * 1.3;
@@ -35,8 +35,12 @@ export function createWorld3dRenderer(canvas, view0 = VIEW0) {
     for (const p of extra) corners.push(raw(p)); // cameras mounted outside the room stay in the picture
     const minX = Math.min(...corners.map((c) => c[0])), maxX = Math.max(...corners.map((c) => c[0]));
     const minY = Math.min(...corners.map((c) => c[1])), maxY = Math.max(...corners.map((c) => c[1]));
-    const F = Math.min((cssW - 24) / (maxX - minX), (cssH - 24) / (maxY - minY));
-    const ox = cssW / 2 - (F * (minX + maxX)) / 2, oy = cssH / 2 + (F * (minY + maxY)) / 2;
+    let F = Math.min((cssW - 24) / (maxX - minX), (cssH - 24) / (maxY - minY));
+    let ox = cssW / 2 - (F * (minX + maxX)) / 2, oy = cssH / 2 + (F * (minY + maxY)) / 2;
+    if (focus) { // zoom in on a point, centered (clean mode follows the action)
+      const q = raw(focus);
+      F *= zoom; ox = cssW / 2 - F * q[0]; oy = cssH / 2 + F * q[1];
+    }
     const P = (x, y, z) => { const q = raw([x, y, z]); return { x: ox + F * q[0], y: oy - F * q[1], zc: q[2], s: F / q[2] }; };
     proj = { eye, f, r, u, F, ox, oy };
     return P;
@@ -46,8 +50,10 @@ export function createWorld3dRenderer(canvas, view0 = VIEW0) {
   // Side by side (duel.html): pipAt 'bottom' puts the pictures in a row under the room, with two
   // slots even for one camera so both panes draw the room at the same scale; fitExtra adds points
   // (the other pane's camera) to the fit; story marks readings on the look-alike and the robot's
-  // error in red, and labels how old the newest remote answer is.
-  function draw(view, { compare = false, pixels = null, height = null, demo = false, pipAt = 'right', fitExtra = [], story = false } = {}) {
+  // error in red, and labels how old the newest remote answer is. clean (with pipAt 'none'): for a
+  // video seen on a phone. No pictures, streaks or small labels; big ball labels, a thick red
+  // line while the robot is off; focus/zoom follow the action.
+  function draw(view, { compare = false, pixels = null, height = null, demo = false, pipAt = 'right', fitExtra = [], story = false, clean = false, focus = null, zoom = 1 } = {}) {
     const { width: W, height: H, depth: D } = view.config.world;
     const cssW = canvas.parentElement.clientWidth || 600;
     const cssH = height ? Math.max(240, Math.round(height)) : Math.round(cssW * 0.62);
@@ -61,24 +67,25 @@ export function createWorld3dRenderer(canvas, view0 = VIEW0) {
     const capW = Math.max(0, ...caption.map((l) => ctx.measureText(l).width));
     const bottom = pipAt === 'bottom' && pixels?.cam;
     const strip = bottom ? stripOf(pixels, cssW) : null;
-    const reserve = pixels?.last && !narrow && !bottom ? Math.max(pipWidth(cssW, two), capW) + 30 : 0;
-    const P = setup(view, cssW - reserve, cssH - (strip?.h ?? 0), [pixels?.cam?.pos, pixels?.camB?.pos, ...fitExtra].filter(Boolean), demo || bottom);
+    const reserve = pixels?.last && !narrow && !bottom && pipAt !== 'none' ? Math.max(pipWidth(cssW, two), capW) + 30 : 0;
+    const P = setup(view, cssW - reserve, cssH - (strip?.h ?? 0), [pixels?.cam?.pos, pixels?.camB?.pos, ...fitExtra].filter(Boolean), demo || bottom || clean, focus, zoom);
     const bad = c.bad || '#e5484d';
     ctx.clearRect(0, 0, cssW, cssH);
     ctx.fillStyle = c.bg; ctx.fillRect(0, 0, cssW, cssH);
 
     // Floor grid, then the room's edges.
     ctx.lineWidth = 1;
-    for (let x = 0; x <= W; x++) seg(ctx, P(x, 0, 0), P(x, H, 0), c.line, x % 5 === 0 || x === W ? 1 : 0.55);
-    for (let y = 0; y <= H; y++) seg(ctx, P(0, y, 0), P(W, y, 0), c.line, y % 5 === 0 || y === H ? 1 : 0.55);
+    const gk = clean ? 0.6 : 1;
+    for (let x = 0; x <= W; x++) seg(ctx, P(x, 0, 0), P(x, H, 0), c.line, gk * (x % 5 === 0 || x === W ? 1 : 0.55));
+    for (let y = 0; y <= H; y++) seg(ctx, P(0, y, 0), P(W, y, 0), c.line, gk * (y % 5 === 0 || y === H ? 1 : 0.55));
     for (const [x, y] of [[0, 0], [W, 0], [0, H], [W, H]]) seg(ctx, P(x, y, 0), P(x, y, D), c.line, 0.8);
     ctx.setLineDash([3, 4]);
     for (const [a, b] of [[[0, 0], [W, 0]], [[W, 0], [W, H]], [[W, H], [0, H]], [[0, H], [0, 0]]]) seg(ctx, P(a[0], a[1], D), P(b[0], b[1], D), c.line, 0.8);
     ctx.setLineDash([]);
     ctx.font = '11px Inter, system-ui, sans-serif'; ctx.fillStyle = c.ink2; ctx.textBaseline = 'middle';
     const tick = P(0, 0, D);
-    ctx.globalAlpha = 0.8; ctx.fillText(`${D} m`, tick.x + 5, tick.y);
-    ctx.globalAlpha = 0.6; if (!demo && pipAt !== 'bottom') ctx.fillText('drag to turn', 10, cssH - 10);
+    ctx.globalAlpha = 0.8; if (!clean) ctx.fillText(`${D} m`, tick.x + 5, tick.y);
+    ctx.globalAlpha = 0.6; if (!demo && pipAt === 'right') ctx.fillText('drag to turn', 10, cssH - 10);
 
     // Cameras (world.camera3d.pos, or a sensor's own pos; world.camera3d2 when there is a second).
     const camAt = (name) => view.config.sensors[name]?.pos ?? view.config.world.camera3d?.pos ?? [W / 2, -1, 4];
@@ -90,7 +97,9 @@ export function createWorld3dRenderer(canvas, view0 = VIEW0) {
       ctx.globalAlpha = 0.85; ctx.strokeStyle = c.ink; ctx.lineWidth = 1.2;
       ctx.strokeRect(q.x - 6, q.y - 4, 12, 8);
       ctx.beginPath(); ctx.moveTo(q.x + 6, q.y); ctx.lineTo(q.x + 11, q.y - 4); ctx.lineTo(q.x + 11, q.y + 4); ctx.closePath(); ctx.stroke();
-      ctx.globalAlpha = 0.6; ctx.fillStyle = c.ink2; ctx.textAlign = 'center'; ctx.fillText(label, q.x + 2, q.y + 14); ctx.textAlign = 'left';
+      if (clean) ctx.font = '600 15px Inter, system-ui, sans-serif';
+      ctx.globalAlpha = clean ? 0.85 : 0.6; ctx.fillStyle = c.ink2; ctx.textAlign = 'center'; ctx.fillText(label, q.x + 2, q.y + (clean ? 18 : 14)); ctx.textAlign = 'left';
+      ctx.font = '11px Inter, system-ui, sans-serif';
     }
 
     // The pixel cameras' fields of view (a short pyramid along the four corner rays), and each
@@ -168,18 +177,18 @@ export function createWorld3dRenderer(canvas, view0 = VIEW0) {
       const off = Math.hypot(ea.x - tr.x, ea.y - tr.y, (ea.z ?? 0) - (tr.z ?? 0));
       const a = P(ea.x, ea.y, ea.z ?? 0), b = P(tr.x, tr.y, tr.z ?? 0);
       if (story && off > 0.5) {
-        ctx.globalAlpha = 0.95; ctx.strokeStyle = bad; ctx.lineWidth = 2; ctx.setLineDash([5, 4]);
+        ctx.globalAlpha = 0.95; ctx.strokeStyle = bad; ctx.lineWidth = clean ? 4 : 2; ctx.setLineDash(clean ? [] : [5, 4]); ctx.lineCap = 'round';
         line(ctx, a, b); ctx.setLineDash([]);
-        // At the robot's end of the line, on the side away from the target.
+        // At the robot's end of the line, on the side away from the target (not in clean: the line says it).
         const dx = a.x - b.x, dy = a.y - b.y, n = Math.hypot(dx, dy) || 1;
-        late.push(() => tag(ctx, c, `robot ${off.toFixed(1)} m off`, a.x + (dx / n) * 22, a.y + (dy / n) * 22 - 4, bad, dx < 0 ? 'right' : 'left'));
+        if (!clean) late.push(() => tag(ctx, c, `robot ${off.toFixed(1)} m off`, a.x + (dx / n) * 22, a.y + (dy / n) * 22 - 4, bad, dx < 0 ? 'right' : 'left'));
       } else {
         ctx.globalAlpha = 0.5; ctx.strokeStyle = c.ink2; ctx.lineWidth = 1; ctx.setLineDash([1, 3]);
         line(ctx, a, b); ctx.setLineDash([]);
       }
     }
     // How late the newest remote answer is: where it says the ball was, a line to where it is now.
-    if (story) {
+    if (story && !clean) {
       const rm = view.recent.filter((m) => m.sensor === 'slow').at(-1);
       if (rm) {
         const q = P(rm.x, rm.y, rm.z ?? 0), b = P(tr.x, tr.y, tr.z ?? 0);
@@ -199,37 +208,48 @@ export function createWorld3dRenderer(canvas, view0 = VIEW0) {
       ctx.setLineDash([]);
       if (it.kind === 'recent') {
         const ax = it.m.cov && longAxis(it.m.cov);
-        if (ax && ax.sd > 0.02) {
+        if (ax && ax.sd > 0.02 && !clean) {
           const k = 2 * ax.sd, p = it.p;
           ctx.globalAlpha = it.alpha * 0.45; ctx.strokeStyle = c.ink; ctx.lineWidth = 1;
           line(ctx, P(p[0] - k * ax.v[0], p[1] - k * ax.v[1], p[2] - k * ax.v[2]), P(p[0] + k * ax.v[0], p[1] + k * ax.v[1], p[2] + k * ax.v[2]));
         }
         const wr = story && it.m.sensor === 'fast' && pixels?.wrongSet?.has(it.m.tCapture);
-        ctx.globalAlpha = wr ? Math.min(1, it.alpha * 1.4) : it.alpha; ctx.fillStyle = wr ? bad : c.ink; mark(ctx, it.m.sensor, q.x, q.y, wr ? 3.4 : 2.4, true);
+        ctx.globalAlpha = wr ? Math.min(1, it.alpha * 1.4) : it.alpha * (clean ? 0.6 : 1); ctx.fillStyle = wr ? bad : c.ink;
+        mark(ctx, it.m.sensor, q.x, q.y, wr ? (clean ? 5 : 3.4) : 2.4, true);
       } else if (it.kind === 'flight') {
         ctx.strokeStyle = story && it.m.wrong ? bad : c.ink; ctx.lineWidth = 1.2;
         ctx.globalAlpha = 0.85; mark(ctx, it.m.sensor, q.x, q.y, 3.4, false);
+        if (clean) continue;
         ctx.globalAlpha = 0.25; ctx.beginPath(); ctx.arc(q.x, q.y, 7, 0, Math.PI * 2); ctx.stroke();
         ctx.globalAlpha = 0.9; ctx.beginPath(); ctx.arc(q.x, q.y, 7, -Math.PI / 2, -Math.PI / 2 + it.prog * Math.PI * 2); ctx.stroke();
       } else if (it.kind === 'decoy') {
         // The look-alike: the same size, drawn hollow so the eye can tell which is which.
-        const rad = Math.max(6, q.s * 0.3);
+        const rad = Math.max(6, q.s * 0.3) * (clean ? 1.6 : 1);
         ctx.globalAlpha = 0.9; ctx.strokeStyle = c.ink; ctx.lineWidth = 1.6;
         ctx.beginPath(); ctx.arc(q.x, q.y, rad - 0.8, 0, Math.PI * 2); ctx.stroke();
-        late.push(() => sideLabel(ctx, c, 'look-alike', q, rad, q.x >= P(tr.x, tr.y, tr.z ?? 0).x));
+        late.push(() => sideLabel(ctx, c, clean ? 'fake ball' : 'look-alike', q, rad, q.x >= P(tr.x, tr.y, tr.z ?? 0).x, clean));
       } else if (it.kind === 'truth') {
-        const rad = Math.max(6, q.s * 0.3);
+        const rad = Math.max(6, q.s * 0.3) * (clean ? 1.6 : 1);
         ctx.globalAlpha = 1; ctx.fillStyle = c.ink;
         ctx.beginPath(); ctx.arc(q.x, q.y, rad, 0, Math.PI * 2); ctx.fill();
         ctx.strokeStyle = c.bg; ctx.lineWidth = 1.5; ctx.stroke();
-        if (dc) late.push(() => sideLabel(ctx, c, 'target', q, rad, q.x > P(dc.x, dc.y, dc.z).x));
+        if (dc) late.push(() => (clean ? tag(ctx, c, 'real ball', q.x, q.y + rad + 18, c.ink, 'center', 24) : sideLabel(ctx, c, 'target', q, rad, q.x > P(dc.x, dc.y, dc.z).x)));
       } else if (it.kind === 'est') {
-        const k = it.on ? 10 : 7;
-        ctx.globalAlpha = it.on ? 1 : 0.5; ctx.strokeStyle = c.ink; ctx.lineWidth = it.on ? 2 : 1.2;
+        // clean: the robot is just where it thinks the ball is, a bold cross, red and labeled when off.
+        const offC = clean && it.on ? Math.hypot(it.p[0] - tr.x, it.p[1] - tr.y, it.p[2] - (tr.z ?? 0)) : 0;
+        const k = clean && it.on ? 18 : it.on ? 10 : 7;
+        ctx.globalAlpha = it.on ? 1 : 0.5; ctx.strokeStyle = offC > 0.5 ? bad : c.ink; ctx.lineWidth = clean && it.on ? 4 : it.on ? 2 : 1.2;
+        if (offC > 0.5) { // up and to the left on a leader line: the balls' labels sit level with them
+          const lx = q.x - 64, ly = q.y - 58;
+          ctx.globalAlpha = 0.9; ctx.strokeStyle = bad; ctx.lineWidth = 1.5; line(ctx, { x: q.x - 6, y: q.y - 6 }, { x: lx + 4, y: ly + 10 });
+          ctx.strokeStyle = bad; ctx.lineWidth = clean ? 3.5 : 2;
+          late.push(() => tag(ctx, c, 'robot', lx, ly, bad, 'right', 24));
+        }
         ctx.setLineDash(it.on ? [] : DASH[it.id]);
         ctx.beginPath(); ctx.moveTo(q.x - k, q.y); ctx.lineTo(q.x + k, q.y); ctx.moveTo(q.x, q.y - k); ctx.lineTo(q.x, q.y + k); ctx.stroke();
         if (!it.on) labels.push({ id: it.id, ax: q.x, ay: q.y });
       } else if (it.kind === 'robot') {
+        if (clean) continue;
         // A drone: four rotors on a cross, seen from above in perspective.
         const s = Math.max(7, q.s * (it.on ? 0.5 : 0.4));
         ctx.globalAlpha = it.on ? 1 : 0.5; ctx.strokeStyle = c.ink; ctx.lineWidth = it.on ? 1.6 : 1;
@@ -246,7 +266,7 @@ export function createWorld3dRenderer(canvas, view0 = VIEW0) {
     placeLabels(ctx, labels, c, cssW, cssH);
     for (const f of late) f();
     if (strip && pixels.last) drawStrip(ctx, c, view, pixels, strip, cssW, cssH, story ? bad : null);
-    else if (pixels?.last) drawPip(ctx, c, view, pixels, cssW, caption);
+    else if (pixels?.last && pipAt !== 'none') drawPip(ctx, c, view, pixels, cssW, caption);
     if (demo && pixels) narrate(ctx, c, pixels, cssH);
     ctx.globalAlpha = 1;
   }
@@ -395,17 +415,18 @@ function stripOf({ cam }, cssW) {
 }
 
 /** A haloed label at (x, y). */
-function tag(ctx, c, text, x, y, color, align = 'left') {
-  ctx.setLineDash([]); ctx.font = '600 13px Inter, system-ui, sans-serif'; ctx.textBaseline = 'middle'; ctx.textAlign = align;
+function tag(ctx, c, text, x, y, color, align = 'left', size = 13) {
+  ctx.setLineDash([]); ctx.font = `${size > 13 ? 700 : 600} ${size}px Inter, system-ui, sans-serif`; ctx.textBaseline = 'middle'; ctx.textAlign = align;
   ctx.globalAlpha = 1; ctx.strokeStyle = c.bg; ctx.lineWidth = 4; ctx.lineJoin = 'round'; ctx.strokeText(text, x, y);
   ctx.fillStyle = color; ctx.fillText(text, x, y);
   ctx.textAlign = 'left';
 }
 
 /** A label beside a ball, on the left or the right. */
-function sideLabel(ctx, c, text, q, rad, right) {
-  const x = q.x + (right ? rad + 6 : -rad - 6), y = q.y - rad - 4;
-  ctx.setLineDash([]); ctx.font = FONT; ctx.textBaseline = 'middle'; ctx.textAlign = right ? 'left' : 'right';
+function sideLabel(ctx, c, text, q, rad, right, big = false) {
+  // big (clean): level with the ball, beside it; otherwise above it.
+  const x = q.x + (right ? rad + (big ? 10 : 6) : -rad - (big ? 10 : 6)), y = big ? q.y : q.y - rad - 4;
+  ctx.setLineDash([]); ctx.font = big ? '700 24px Inter, system-ui, sans-serif' : FONT; ctx.textBaseline = 'middle'; ctx.textAlign = right ? 'left' : 'right';
   ctx.globalAlpha = 0.9; ctx.strokeStyle = c.bg; ctx.lineWidth = 3; ctx.lineJoin = 'round'; ctx.strokeText(text, x, y);
   ctx.fillStyle = c.ink; ctx.fillText(text, x, y);
   ctx.textAlign = 'left';
