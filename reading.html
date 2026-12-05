@@ -1650,7 +1650,28 @@ layer.push({ sensor: 'vlm', tCapture, x, y, sigma: 0.05 }, nowMs);             /
 <div class="note">
   <p><strong>Two 2D assumptions broke in 3D.</strong> The speed limit (6 m/s) clipped the falling ball, which reaches about 9 m/s, and made gravity look useless until it was raised to 12. And the local cross-check, built for detectors that lock onto decoys, muted good readings when the sensors were nearly perfect, because its tolerance scales with their tiny sigmas. With normal noise it is neutral.</p>
 </div>
-<p class="aside">Not in 3D yet: the live side (camera frames, the real detectors and the VLM, the scenery map, identity, the moving camera) and the perception and obstacle benches. They work on 2D pictures of a floor. <code>node scripts/bench.mjs throw</code> and <code>--3d</code> run the bench in 3D; the playground opens in 3D at <a href="./index.html?dims=3&amp;motion=throw&amp;gravity">?dims=3&amp;motion=throw&amp;gravity</a>.</p>
+<h3>From real pixels, with the real GPU</h3>
+<p>The cameras above are a noise model. So now the pictures are rendered: a pinhole camera on the near wall, 6 m up, sees the room in perspective, with the ball ray-traced, its shadow on the floor and pixel noise. The local detector is the same dumb dark-blob finder as in 2D. The remote is the real Grounding DINO on the GPU box, sent the same frames. Either one turns what it found into a 3D reading: the direction from where the ball is in the picture, the distance from how big it looks.</p>
+<div class="tablewrap"><table>
+  <thead><tr><th>Error of one reading, 10–12 m away</th><th class="num">Across the line of sight</th><th class="num">Along it</th></tr></thead>
+  <tbody>
+    <tr><td>local dark-blob detector</td><td class="num">0.5 cm</td><td class="num">38.5 cm</td></tr>
+    <tr><td>Grounding DINO’s box, size corrected</td><td class="num">1.7 cm</td><td class="num">89.2 cm</td></tr>
+    <tr><td>what the 3D sim’s camera assumed</td><td class="num">30 cm</td><td class="num">151 cm</td></tr>
+  </tbody>
+</table></div>
+<p>Depth is the weak axis, as the model said, by a factor of 50 to 100. A detector’s box is a worse ruler than a counted blob: Grounding DINO’s boxes are about 1.5 pixels too big in radius at any range, which read raw puts the ball 3.7 m too near at 11 m, and even corrected its range is twice as bad. Qwen2.5-VL’s boxes were too noisy to range by at all.</p>
+<p>Live, in real time, with Grounding DINO answering in 100 ms (3 seeds × 60 s):</p>
+<div class="tablewrap"><table>
+  <thead><tr><th>Live, Grounding DINO</th><th class="num">Newest</th><th class="num">Dead reckoning</th><th class="num">Rewind</th><th class="num">Adaptive</th></tr></thead>
+  <tbody>
+    <tr><td>drone (wander)</td><td class="num">49.7 cm</td><td class="num">30.3</td><td class="num">26.3</td><td class="num"><strong>26.1</strong></td></tr>
+    <tr><td>thrown ball</td><td class="num">69.3 cm</td><td class="num"><strong>46.4</strong></td><td class="num">125.3</td><td class="num">123.2</td></tr>
+    <tr><td>thrown ball, filters know gravity and the floor</td><td class="num">70.0 cm</td><td class="num">46.6</td><td class="num">48.2</td><td class="num"><strong>45.9</strong></td></tr>
+  </tbody>
+</table></div>
+<p>On the drone, real pixels halved the error of the simulated cameras (rewind 52 → 26 cm). On the thrown ball they made the filters <em>twice as bad</em>. The readings were precise and said so; the constant-velocity filter was badly wrong at every bounce and didn’t. So the gate threw away the correct readings after each bounce, because they disagreed with a confident wrong prediction. Knowing gravity and the floor, and admitting a little more uncertainty in the motion model, brings it back. Meanwhile dead reckoning, which only ever projects 40 ms ahead, was as good as anything without knowing any physics. <strong>The better the sensor, the more honest the motion model has to be about what it can’t predict.</strong></p>
+<p class="aside">Not in 3D yet: the playground’s live mode (the VLM, the scenery map, identity, the moving camera) and the perception and obstacle benches. The real GPU runs in 3D through <code>scripts/vision3d.mjs live</code>. They work on 2D pictures of a floor. <code>node scripts/bench.mjs throw</code> and <code>--3d</code> run the bench in 3D; the playground opens in 3D at <a href="./index.html?dims=3&amp;motion=throw&amp;gravity">?dims=3&amp;motion=throw&amp;gravity</a>.</p>
 
 <!-- 22 ----------------------------------------------------------------- -->
 <h2 id="try"><span class="n">22</span>Try this</h2>
@@ -1677,7 +1698,7 @@ layer.push({ sensor: 'vlm', tCapture, x, y, sigma: 0.05 }, nowMs);             /
   <li><strong>A third opinion for the blind spot.</strong> A slow sensor that is consistently wrong can only be caught by an independent source. A second model, or a cheap per-object appearance model learned while identity is trusted, could be that third voice; the 3B and 7B disagree too often (section 19) to be it as they are.</li>
   <li><strong>A purity check that understands swaps.</strong> In a swap, the VLM’s corrections count against it. Telling a correction (votes that move to a new track and stay) from flip-flopping would win back most of what the mirror test still costs with an honest VLM.</li>
   <li><strong>Obstacles in 2-D, with a planner.</strong> The obstacle bench is a straight path where the robot can only wait. A planner that goes around, and obstacles that move, would change what a false stop costs.</li>
-  <li><strong>The live side in 3D.</strong> The 3D sim has cameras that see depth badly, but no camera images yet: rendering the flying ball, detecting it in a picture and turning a box into a 3D reading (with its depth from size or from a second camera) would bring the real detectors, the VLM and identity into 3D.</li>
+  <li><strong>Identity in 3D.</strong> The real GPU now runs in 3D (section 21), but only on one ball. A look-alike that flies, and the VLM’s “which one” with its mirror test, would bring identity into 3D, where depth is the weak axis: two balls along the same line of sight look alike in direction and differ only in the coordinate the cameras measure worst.</li>
   <li><strong>More seeds live.</strong> The live tables have 5–10 seeds per condition; the spread between seeds is still about as large as the differences between rules.</li>
 </ul>
 

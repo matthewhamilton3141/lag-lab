@@ -214,8 +214,9 @@ export function createWorld(patch) {
      * bad entry (a NaN coordinate, a missing score) is just dropped, because the primary
      * reading is still good and one broken candidate shouldn't throw the frame away.
      * No usable alts = the measurement has no `alts` key at all, exactly like a simulated one.
+     * z and cov (optional, 3D): the reading's height and its 3x3 covariance (Measurement.z, .cov).
      */
-    inject({ sensor, tCapture, x, y, sigma, alts, view } = {}) {
+    inject({ sensor, tCapture, x, y, z, cov, sigma, alts, view } = {}) {
       if (!SENSOR_NAMES.includes(sensor)) throw new Error(`inject: unknown sensor "${sensor}"`);
       if (!Number.isFinite(tCapture)) throw new Error('inject: tCapture must be a number');
       if (tCapture > t) throw new Error(`inject: tCapture ${tCapture} is after world t ${t}`);
@@ -227,6 +228,10 @@ export function createWorld(patch) {
       const clean = cleanAlts(alts);
       if (clean.length) m.alts = clean;
       if (Number.isInteger(view)) m.view = view; // which view of the frame (live.remoteMirror)
+      if (Number.isFinite(z)) {
+        m.z = z;
+        if (Array.isArray(cov) && cov.length === 3) m.cov = cov.map((r) => r.slice());
+      }
       injected.push(m);
       return id;
     },

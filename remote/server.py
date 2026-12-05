@@ -243,11 +243,17 @@ def create_app(detector=None, *, stale_ms: float = PROTOCOL["staleMs"], threshol
         _record(state, infer_ms, queue_ms, wait_ms)
         p_yes = getattr(d, "last_p_yes", None)
         return {"id": fid, "t": ft, "model": d.name, "inferMs": round(infer_ms, 1),
-                "queueMs": round(queue_ms, 1), "waitMs": round(wait_ms, 1), "dets": dets,
-                **({"pYes": round(p_yes, 4)} if p_yes is not None else {})}
+                "queueMs": round(queue_ms, 1), "waitMs": round(wait_ms, 1), "dets": _plain(dets),
+                **({"pYes": round(float(p_yes), 4)} if p_yes is not None else {})}
 
     app.state.lag_lab = state
     return app
+
+
+def _plain(dets):
+    """Detections with numpy scalars turned into plain Python numbers (newer FastAPI
+    versions refuse to serialise numpy.float32)."""
+    return [{k: (v.item() if isinstance(v, np.generic) else v) for k, v in det.items()} for det in dets]
 
 
 def _record(state, infer_ms, queue_ms, wait_ms, every=300):

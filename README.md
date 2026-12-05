@@ -665,6 +665,48 @@ Two things found on the way:
 
 In the playground, pick World "3D: it flies". Drag the map to turn it, and double-click to reset the view. Each object has a shadow on the floor and a dotted line down to it, which is how height reads in a flat picture. The readings visibly stretch along the camera's line of sight. "Thrown ball" and "Filters know gravity and the floor" appear in 3D. `/?dims=3&motion=throw&gravity` opens straight into it.
 
-Not in 3D yet: the live side (rendered camera frames, the real detectors and VLM, the scenery map, identity, the moving camera), the perception bench and the obstacle bench. They work on 2D pictures of a floor, and stay 2D.
+### 3D from real pixels
+
+The cameras above are a noise model. Now the pictures are real (rendered), and so is the GPU. A pinhole camera on the near wall (`src/live/camera3d.js`; 640 x 384, 6 m up, 120° wide, so 95% of the room is in view) renders the room in perspective. The ball is ray-traced, so its outline is what a lens sees, with its soft shadow and pixel noise (`src/live/scene3d.js`). Two detectors turn the picture into a 3D reading (`src/live/detect3d.js`): the direction from the ray through the ball's centre, the distance from its apparent size (a ball of known radius, 0.11 m, corrected for how a sphere stretches toward the edge of the picture), and a covariance that says how sure each is.
+
+- **Local**: the same cheap dark-blob detector as in 2D, at 30 Hz. The blob's area measures the size. It ignores blobs touching the picture's edge: a ball cut off by the frame looks small, so far, and its range comes out meters too long.
+- **Remote**: Grounding DINO on the GPU box, sent the same frames. Its box gives the centre and, through a fitted correction, the size (below).
+
+**How good is a reading?** Random balls in view, error of the reading by range (`node scripts/vision3d.mjs calib` for the local detector; `remote-calib --url ...` for the GPU, correction fitted on half the frames and checked on the other half):
+
+| Range | Local: across the line of sight | Local: along it (bias) | Grounding DINO: across | Grounding DINO: along, corrected (bias) | The 3D sim's local camera assumes |
+|---|---|---|---|---|---|
+| 4-6 m | 0.2 cm | 12.6 cm (+9.5) | 1.2 cm | 28.9 cm (+20) | 31 cm |
+| 8-10 m | 0.4 cm | 28.1 cm (+5.9) | 1.6 cm | 72.6 cm (+29) | 101 cm |
+| 10-12 m | 0.5 cm | 38.5 cm (-4.0) | 1.7 cm | 89.2 cm (+3) | 151 cm |
+| 12-14 m | 0.7 cm | 54.0 cm (-16.5) | 1.8 cm | 130.8 cm (-33) | 211 cm |
+
+The model's shape holds: direction is nearly perfect, and depth is 50 to 100 times worse and grows with range. The local blob is the better ruler. Grounding DINO's boxes are about 1.5 px too big in radius whatever the range, a fixed margin, not a proportion (raw, that reads the ball meters too near: 3.7 m at 11 m), and even corrected its range is 2-2.5x worse than the blob's. The local bias comes from the highlight, a light spot inside the blob that makes the ball look smaller and so farther. Qwen2.5-VL-7B, tried the same way on the 4 m camera, found the ball on 76% of frames at 1x and 97% at 2x (1.5 s each), with the direction to 1-3 cm, but its boxes are too noisy to range by: 0.5-1.2 m off even corrected. The detectors' claimed sigmas (`DETECT3D_DEFAULTS`, `BOX3D`) come from these runs.
+
+**Closed loop, offline** (`vision3d.mjs loop`): the local sensor from pixels, the remote the simulated one, 3 seeds x 60 s, rmse in cm:
+
+| | Newest | Dead reckoning | Rewind | Adaptive |
+|---|---|---|---|---|
+| wander, simulated local camera | 131.1 | 102.3 | 52.2 | 49.8 |
+| wander, local from pixels | 44.9 | 30.3 | **25.8** | **25.5** |
+| throw, simulated local camera | 141.6 | 116.0 | 71.0 | 69.5 |
+| throw, local from pixels | 63.9 | 46.8 | 136.9 | 134.9 |
+| throw, pixels, gravity + floor + accelNoise 10 | 63.9 | 46.8 | **45.1** | **43.4** |
+
+**Live** (`vision3d.mjs live`): real time, the local camera from pixels, and the remote the real Grounding DINO on the A10, sent every frame it could take (one in flight; 340-490 answers a minute, 100 ms round trip). Each answer's best box becomes a 3D reading by size and lands when it really arrives. Its readings were within 1 m of the ball on 63-82% of answers, with a median 3D error of 46-76 cm: the direction is right, the range is the box's. 3 seeds x 60 s, rmse over the three (`data/vision3d/`):
+
+| Live, Grounding DINO | Newest | Dead reckoning | Filter on arrival | Rewind | Delayed | Adaptive |
+|---|---|---|---|---|---|---|
+| wander | 49.7 | 30.3 | 42.2 | 26.3 | 46.9 | **26.1** |
+| throw | 69.3 | **46.4** | 140.9 | 125.3 | 207.1 | 123.2 |
+| throw, gravity + floor + accelNoise 10 | 70.0 | 46.6 | 71.5 | 48.2 | 101.0 | **45.9** |
+
+The live numbers match the offline ones, so the simulated remote was a fair stand-in. Three things this shows:
+
+- **Better readings make a better estimate on the drone**, about twice as good as with the simulated cameras (rewind 52 -> 26 cm), live as offline.
+- **On the thrown ball, better readings made the filters twice as bad.** The pixel readings are precise and say so. A constant-velocity filter is badly wrong at every bounce and doesn't say so (accelNoise 4, against a ball whose velocity flips in one tick). So after each bounce, correct readings look impossible and the gate throws them away, and the filter coasts until the remote's persistence pulls it back. The simulated camera's depth noise had hidden this: its readings were vague enough to pass. Turning the gate off (offline, 4 m camera) brought the throw back to 63 cm but hurt the drone (42 -> 63), where the gate earns its keep. What works for both is a motion model that is honest about what it can't predict: gravity and the floor for what is known, more process noise for what isn't. With a better sensor, the model's own error has to be stated too.
+- **With a good, fast local camera, dead reckoning is as good as anything on the thrown ball** (46 cm). It projects only 40 ms from a line fit through the last quarter second, so it never trusts a model long enough to be wrong by much. Rewind and adaptive only match it once they know the physics. The ladder of section 4 assumed a noisy fast sensor; with a precise one, the simplest predictor that respects capture times is already close.
+
+Not in 3D yet: the playground's live mode and `split-brain.mjs` (with the VLM, the scenery map, identity and the moving camera), the perception bench and the obstacle bench. They work on 2D pictures of a floor. In 3D, the real GPU runs through `scripts/vision3d.mjs live` only.
 
 Other clips: `node scripts/make-clip.mjs` renders the before/after clips of the simulated scene (`node scripts/sim-recordings.mjs` first, for the two simulated ones). `docs/prior-art.md` is a sourced brief on what these techniques are called in tracking, robotics and games. `docs/prior-art-identity.md` does the same for identity and the mirror test: the check itself is a known idea (LLM-judge position consistency, flip test-time augmentation), Qwen2.5-VL's side bias is documented, and what we found no precedent for is folding the mirror into frames already being sent and using the score to gate a slow sensor's identity votes.

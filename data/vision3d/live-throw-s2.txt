@@ -1,0 +1,11 @@
+
+3D live, throw, seed 2, 60 s real time. Remote: IDEA-Research/grounding-dino-tiny (640 x 384, "a black ball")
+local: ball found in 1800 of 1800 frames | remote: 464 answers of 465 sent, rtt p50 100 ms, 294 of 464 boxes within 1 m of the ball, 3D error p50 76 cm
+estimator           rmse cm
+Newest arrival          77.4
+Interpolate            120.6
+Dead reckoning          51.6
+Filter on arrival      132.7
+Rewind & replay        116.5
+Delayed horizon        200.2
+Adaptive predict       113.8
