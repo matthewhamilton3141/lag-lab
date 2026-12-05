@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>One Camera vs Two</title>
+  <meta name="description" content="The same run side by side: one camera fooled by a look-alike, two cameras not.">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&display=swap">
+  <link rel="stylesheet" href="./styles.css">
+  <style>
+    body.duel { height: 100vh; margin: 0; display: flex; flex-direction: column; overflow: hidden; background: var(--bg); color: var(--ink); }
+    .dtop { padding: 16px 20px 12px; min-height: 78px; }
+    #n1 { font-size: 21px; font-weight: 600; letter-spacing: -0.01em; }
+    #n2 { display: block; margin-top: 5px; font-size: 15px; color: var(--ink-2); }
+    .duo { flex: 1; min-height: 0; display: grid; grid-template-columns: 1fr 1fr; gap: 12px; padding: 0 12px 12px; }
+    .pane { display: flex; flex-direction: column; min-height: 0; min-width: 0; border: 1px solid var(--line); }
+    .ph { display: flex; align-items: center; gap: 14px; padding: 10px 12px; border-bottom: 1px solid var(--line); }
+    .ph h2 { font-size: 18px; margin: 0; font-weight: 600; white-space: nowrap; }
+    .ph .err { font-size: 15px; color: var(--ink-2); font-variant-numeric: tabular-nums; white-space: nowrap; }
+    .ph .err b { color: var(--ink); font-weight: 600; }
+    .ph .err.bad b { color: var(--bad); }
+    .ph canvas { margin-left: auto; display: block; }
+    .wrap { flex: 1; min-height: 0; overflow: hidden; position: relative; }
+    .wrap canvas { position: absolute; left: 0; top: 0; display: block; width: 100%; }
+    @media (max-width: 700px) { .duo { grid-template-columns: 1fr; } }
+  </style>
+</head>
+<body class="duel">
+  <header class="dtop"><span id="n1"></span><span id="n2"></span></header>
+  <main class="duo">
+    <section class="pane">
+      <div class="ph"><h2>One camera</h2><span class="err" id="e0"></span><canvas id="s0" width="200" height="40" aria-label="Robot's error over the last 8 seconds"></canvas></div>
+      <div class="wrap"><canvas id="w0" aria-label="The room with one camera"></canvas></div>
+    </section>
+    <section class="pane">
+      <div class="ph"><h2>Two cameras</h2><span class="err" id="e1"></span><canvas id="s1" width="200" height="40" aria-label="Robot's error over the last 8 seconds"></canvas></div>
+      <div class="wrap"><canvas id="w1" aria-label="The room with two cameras"></canvas></div>
+    </section>
+  </main>
+  <script type="module" src="./src/ui/duel.js"></script>
+</body>
+</html>

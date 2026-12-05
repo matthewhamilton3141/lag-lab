@@ -62,6 +62,7 @@ export function createPixels3d({ world, noise = true, sensor = 'fast' }) {
   const dcfg = pk0.config.world.decoy3d;
   const decoy = dcfg ? createDecoy3d(pk0.config, seed, dcfg === true ? {} : dcfg) : null;
   let last = null;
+  const wrongT = []; // capture times of readings nearer the look-alike than the target (last 2 s)
 
   function tick() {
     const pk = world.peek();
@@ -100,18 +101,20 @@ export function createPixels3d({ world, noise = true, sensor = 'fast' }) {
       else if (best) { det = best.a; detB = best.b; gap = best.g; r = best.f; stats.both++; }
       else if (det && detB) { gap = rayGap(cam.pos, det, camB.pos, detB).gapM; r = det; stats.apart++; }
     }
-    if (r && dState) {
-      const tr = pk.truth;
-      if (Math.hypot(r.x - dState.x, r.y - dState.y, r.z - dState.z) < Math.hypot(r.x - tr.x, r.y - tr.y, r.z - tr.z)) stats.onDecoy++;
-    }
+    const tr = pk.truth;
+    const onIt = (p) => Boolean(p && dState && Math.hypot(p.x - dState.x, p.y - dState.y, p.z - dState.z) < Math.hypot(p.x - tr.x, p.y - tr.y, p.z - tr.z));
+    const wrong = onIt(r);
+    if (wrong) { stats.onDecoy++; wrongT.push(t); }
+    while (wrongT.length && wrongT[0] < t - 2000) wrongT.shift();
     const zl = lat.normal();
     if (r) {
       stats.found++;
       pending.push({ tArrive: t + Math.max(0, Math.round((sp.latencyMs ?? 40) + (sp.jitterMs ?? 15) * zl)),
-        m: { sensor, tCapture: t, x: r.x, y: r.y, z: r.z, sigma: r.sigma, cov: r.cov } });
+        m: { sensor, tCapture: t, x: r.x, y: r.y, z: r.z, sigma: r.sigma, cov: r.cov, ...(wrong ? { wrong } : {}) } });
     }
-    last = { t, frame, det, hint, frameB, detB, gap, reading: r, decoy: dState, decoyPhase: decoy?.phase() ?? null };
+    last = { t, frame, det, hint, frameB, detB, gap, reading: r, decoy: dState, decoyPhase: decoy?.phase() ?? null,
+      wrong, wrongA: onIt(det), wrongB: onIt(detB) };
   }
 
-  return { cam, camB, camKey, tick, decoy: () => decoy?.state() ?? null, last: () => last, stats: () => ({ ...stats }), pending: () => pending.map((p) => ({ ...p.m, tArrive: p.tArrive })) };
+  return { cam, camB, camKey, tick, decoy: () => decoy?.state() ?? null, last: () => last, wrong: () => new Set(wrongT), stats: () => ({ ...stats }), pending: () => pending.map((p) => ({ ...p.m, tArrive: p.tArrive })) };
 }

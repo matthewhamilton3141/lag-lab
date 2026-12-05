@@ -1,4 +1,4 @@
-/* Lag Lab — monochrome, one font, light + dark. */
+/* Lag Lab — monochrome, one font, light + dark. --bad (red) only marks a mix-up, on the side-by-side page. */
 :root {
   --bg: #ffffff;
   --ink: #111111;
@@ -6,6 +6,7 @@
   --ink-3: #8a8a8a;
   --line: #e3e3e3;
   --panel: #fafafa;
+  --bad: #d4342c;
   color-scheme: light;
 }
 @media (prefers-color-scheme: dark) {
@@ -16,6 +17,7 @@
     --ink-3: #6f6f6f;
     --line: #262626;
     --panel: #121212;
+    --bad: #ff5c4d;
     color-scheme: dark;
   }
 }
@@ -26,6 +28,7 @@
   --ink-3: #6f6f6f;
   --line: #262626;
   --panel: #121212;
+  --bad: #ff5c4d;
   color-scheme: dark;
 }
 

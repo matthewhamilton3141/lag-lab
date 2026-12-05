@@ -14,8 +14,8 @@ import { placeLabels } from './draw-world.js';
 
 const VIEW0 = { yaw: -1.2, pitch: 0.7 };
 
-export function createWorld3dRenderer(canvas) {
-  const cam = { ...VIEW0 };
+export function createWorld3dRenderer(canvas, view0 = VIEW0) {
+  const cam = { ...view0 };
   let proj = null; // the last projection, for toMeters
 
   // tight: fit the floor and the cameras, not the ceiling's far corners (a closer view, for demo).
@@ -43,7 +43,11 @@ export function createWorld3dRenderer(canvas) {
   }
 
   // height: a fixed canvas height (demo mode fills the window); demo: narrate what the look-alike does.
-  function draw(view, { compare = false, pixels = null, height = null, demo = false } = {}) {
+  // Side by side (duel.html): pipAt 'bottom' puts the pictures in a row under the room, with two
+  // slots even for one camera so both panes draw the room at the same scale; fitExtra adds points
+  // (the other pane's camera) to the fit; story marks readings on the look-alike and the robot's
+  // error in red, and labels how old the newest remote answer is.
+  function draw(view, { compare = false, pixels = null, height = null, demo = false, pipAt = 'right', fitExtra = [], story = false } = {}) {
     const { width: W, height: H, depth: D } = view.config.world;
     const cssW = canvas.parentElement.clientWidth || 600;
     const cssH = height ? Math.max(240, Math.round(height)) : Math.round(cssW * 0.62);
@@ -55,8 +59,11 @@ export function createWorld3dRenderer(canvas) {
     const caption = pixels?.last ? pipCaption(pixels, two, narrow) : [];
     ctx.font = FONT;
     const capW = Math.max(0, ...caption.map((l) => ctx.measureText(l).width));
-    const reserve = pixels?.last && !narrow ? Math.max(pipWidth(cssW, two), capW) + 30 : 0;
-    const P = setup(view, cssW - reserve, cssH, [pixels?.cam?.pos, pixels?.camB?.pos].filter(Boolean), demo);
+    const bottom = pipAt === 'bottom' && pixels?.cam;
+    const strip = bottom ? stripOf(pixels, cssW) : null;
+    const reserve = pixels?.last && !narrow && !bottom ? Math.max(pipWidth(cssW, two), capW) + 30 : 0;
+    const P = setup(view, cssW - reserve, cssH - (strip?.h ?? 0), [pixels?.cam?.pos, pixels?.camB?.pos, ...fitExtra].filter(Boolean), demo || bottom);
+    const bad = c.bad || '#e5484d';
     ctx.clearRect(0, 0, cssW, cssH);
     ctx.fillStyle = c.bg; ctx.fillRect(0, 0, cssW, cssH);
 
@@ -71,7 +78,7 @@ export function createWorld3dRenderer(canvas) {
     ctx.font = '11px Inter, system-ui, sans-serif'; ctx.fillStyle = c.ink2; ctx.textBaseline = 'middle';
     const tick = P(0, 0, D);
     ctx.globalAlpha = 0.8; ctx.fillText(`${D} m`, tick.x + 5, tick.y);
-    ctx.globalAlpha = 0.6; if (!demo) ctx.fillText('drag to turn', 10, cssH - 10);
+    ctx.globalAlpha = 0.6; if (!demo && pipAt !== 'bottom') ctx.fillText('drag to turn', 10, cssH - 10);
 
     // Cameras (world.camera3d.pos, or a sensor's own pos; world.camera3d2 when there is a second).
     const camAt = (name) => view.config.sensors[name]?.pos ?? view.config.world.camera3d?.pos ?? [W / 2, -1, 4];
@@ -156,12 +163,37 @@ export function createWorld3dRenderer(canvas) {
 
     // The active estimate's error line.
     const ea = view.est[active];
+    const late = []; // labels drawn over everything
     if (ea) {
-      ctx.globalAlpha = 0.5; ctx.strokeStyle = c.ink2; ctx.lineWidth = 1; ctx.setLineDash([1, 3]);
-      line(ctx, P(ea.x, ea.y, ea.z ?? 0), P(tr.x, tr.y, tr.z ?? 0)); ctx.setLineDash([]);
+      const off = Math.hypot(ea.x - tr.x, ea.y - tr.y, (ea.z ?? 0) - (tr.z ?? 0));
+      const a = P(ea.x, ea.y, ea.z ?? 0), b = P(tr.x, tr.y, tr.z ?? 0);
+      if (story && off > 0.5) {
+        ctx.globalAlpha = 0.95; ctx.strokeStyle = bad; ctx.lineWidth = 2; ctx.setLineDash([5, 4]);
+        line(ctx, a, b); ctx.setLineDash([]);
+        // At the robot's end of the line, on the side away from the target.
+        const dx = a.x - b.x, dy = a.y - b.y, n = Math.hypot(dx, dy) || 1;
+        late.push(() => tag(ctx, c, `robot ${off.toFixed(1)} m off`, a.x + (dx / n) * 22, a.y + (dy / n) * 22 - 4, bad, dx < 0 ? 'right' : 'left'));
+      } else {
+        ctx.globalAlpha = 0.5; ctx.strokeStyle = c.ink2; ctx.lineWidth = 1; ctx.setLineDash([1, 3]);
+        line(ctx, a, b); ctx.setLineDash([]);
+      }
+    }
+    // How late the newest remote answer is: where it says the ball was, a line to where it is now.
+    if (story) {
+      const rm = view.recent.filter((m) => m.sensor === 'slow').at(-1);
+      if (rm) {
+        const q = P(rm.x, rm.y, rm.z ?? 0), b = P(tr.x, tr.y, tr.z ?? 0);
+        ctx.globalAlpha = 0.8; ctx.strokeStyle = c.ink; ctx.lineWidth = 1.2;
+        ctx.strokeRect(q.x - 4, q.y - 4, 8, 8);
+        ctx.globalAlpha = 0.5; ctx.setLineDash([2, 3]); line(ctx, q, b); ctx.setLineDash([]);
+        // Off to the side on a leader line, so it doesn't sit on the readings.
+        const lx = q.x + 60, ly = q.y + 56;
+        ctx.globalAlpha = 0.45; ctx.strokeStyle = c.ink2; ctx.lineWidth = 1; line(ctx, { x: q.x + 4, y: q.y + 4 }, { x: lx - 4, y: ly - 8 });
+        late.push(() => tag(ctx, c, `cloud AI answer, ${((view.t - rm.tCapture) / 1000).toFixed(2)} s old`, lx, ly, c.ink2, 'left'));
+      }
     }
 
-    const labels = [], late = []; // late: ball labels, drawn over everything
+    const labels = [];
     for (const it of items) {
       const { q } = it;
       ctx.setLineDash([]);
@@ -172,9 +204,10 @@ export function createWorld3dRenderer(canvas) {
           ctx.globalAlpha = it.alpha * 0.45; ctx.strokeStyle = c.ink; ctx.lineWidth = 1;
           line(ctx, P(p[0] - k * ax.v[0], p[1] - k * ax.v[1], p[2] - k * ax.v[2]), P(p[0] + k * ax.v[0], p[1] + k * ax.v[1], p[2] + k * ax.v[2]));
         }
-        ctx.globalAlpha = it.alpha; ctx.fillStyle = c.ink; mark(ctx, it.m.sensor, q.x, q.y, 2.4, true);
+        const wr = story && it.m.sensor === 'fast' && pixels?.wrongSet?.has(it.m.tCapture);
+        ctx.globalAlpha = wr ? Math.min(1, it.alpha * 1.4) : it.alpha; ctx.fillStyle = wr ? bad : c.ink; mark(ctx, it.m.sensor, q.x, q.y, wr ? 3.4 : 2.4, true);
       } else if (it.kind === 'flight') {
-        ctx.strokeStyle = c.ink; ctx.lineWidth = 1.2;
+        ctx.strokeStyle = story && it.m.wrong ? bad : c.ink; ctx.lineWidth = 1.2;
         ctx.globalAlpha = 0.85; mark(ctx, it.m.sensor, q.x, q.y, 3.4, false);
         ctx.globalAlpha = 0.25; ctx.beginPath(); ctx.arc(q.x, q.y, 7, 0, Math.PI * 2); ctx.stroke();
         ctx.globalAlpha = 0.9; ctx.beginPath(); ctx.arc(q.x, q.y, 7, -Math.PI / 2, -Math.PI / 2 + it.prog * Math.PI * 2); ctx.stroke();
@@ -212,7 +245,8 @@ export function createWorld3dRenderer(canvas) {
     ctx.setLineDash([]);
     placeLabels(ctx, labels, c, cssW, cssH);
     for (const f of late) f();
-    if (pixels?.last) drawPip(ctx, c, view, pixels, cssW, caption);
+    if (strip && pixels.last) drawStrip(ctx, c, view, pixels, strip, cssW, cssH, story ? bad : null);
+    else if (pixels?.last) drawPip(ctx, c, view, pixels, cssW, caption);
     if (demo && pixels) narrate(ctx, c, pixels, cssH);
     ctx.globalAlpha = 1;
   }
@@ -239,7 +273,32 @@ export function createWorld3dRenderer(canvas) {
     ctx.textAlign = 'left';
   }
 
-  function drawPane(ctx, c, view, { cam: pc, frame: fr, det: d }, cache, t, x0, y0, w, h, label) {
+  // The pictures in a row along the bottom: two slots (an empty one says there is no second
+  // camera), a caption under them. A detection on the look-alike is ringed in red.
+  function drawStrip(ctx, c, view, { cam, camB, last }, { w, h }, cssW, cssH, bad) {
+    const y0 = cssH - h + 4, ph = h - 40;
+    const slots = [{ cam, frame: last.frame, det: last.det, ring: bad && last.wrongA ? bad : null }, camB && last.frameB ? { cam: camB, frame: last.frameB, det: last.detB, ring: bad && last.wrongB ? bad : null } : null];
+    slots.forEach((pn, i) => {
+      const x0 = 10 + i * (w + 10);
+      if (pn) drawPane(ctx, c, view, pn, pips[i], last.t, x0, y0, w, ph, `camera ${i + 1}`);
+      else {
+        ctx.globalAlpha = 0.6; ctx.strokeStyle = c.line; ctx.lineWidth = 1; ctx.setLineDash([4, 4]);
+        ctx.strokeRect(x0 + 0.5, y0 + 0.5, w - 1, ph - 1); ctx.setLineDash([]);
+        ctx.fillStyle = c.ink2; ctx.font = '13px Inter, system-ui, sans-serif'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+        ctx.fillText('no second camera', x0 + w / 2, y0 + ph / 2); ctx.textAlign = 'left';
+      }
+    });
+    const r = last.reading;
+    const sd = (x) => { const v = 100 * longAxis(x.cov).sd; return v.toFixed(v < 1 ? 1 : 0); };
+    let cap = 'no ball found';
+    if (r?.nCams === 2) cap = `Lines of sight meet: fused to ±${sd(r)} cm (each camera alone: ±${sd(last.det)}, ±${sd(last.detB)} cm)`;
+    else if (r) cap = `Distance from the ball's size alone: ${r.rangeM?.toFixed(1) ?? '?'} m, ±${sd(r)} cm`;
+    if (bad && last.wrong) cap += '  ·  on the look-alike';
+    ctx.globalAlpha = 1; ctx.font = '13px Inter, system-ui, sans-serif'; ctx.textBaseline = 'top';
+    ctx.fillStyle = bad && last.wrong ? bad : c.ink2; ctx.fillText(cap, 10, y0 + ph + 10);
+  }
+
+  function drawPane(ctx, c, view, { cam: pc, frame: fr, det: d, ring = null }, cache, t, x0, y0, w, h, label) {
     const pip = cache.canvas;
     if (cache.t !== t) {
       cache.t = t;
@@ -267,7 +326,8 @@ export function createWorld3dRenderer(canvas) {
     }
     if (d) {
       const dx = x0 + d.u * s, dy = y0 + d.v * s, r = Math.max(5, d.rPx * s + 4);
-      haloed(ctx, () => { ctx.beginPath(); ctx.arc(dx, dy, r, 0, Math.PI * 2); ctx.stroke(); }, 1.4);
+      if (ring) { ctx.globalAlpha = 1; ctx.strokeStyle = ring; ctx.lineWidth = 2.5; ctx.beginPath(); ctx.arc(dx, dy, r + 1, 0, Math.PI * 2); ctx.stroke(); }
+      else haloed(ctx, () => { ctx.beginPath(); ctx.arc(dx, dy, r, 0, Math.PI * 2); ctx.stroke(); }, 1.4);
     }
     ctx.restore();
     ctx.font = '10px Inter, system-ui, sans-serif'; ctx.textBaseline = 'top';
@@ -326,6 +386,20 @@ function pipCaption({ last, stats }, two, narrow) {
     return [`${which}ball ${(2 * d.rPx).toFixed(1)} px across`, `so ${d.rangeM.toFixed(1)} m away, ±${sd(d)} cm`];
   }
   return narrow ? ['no ball found'] : ['Local camera: no ball found', found].filter(Boolean);
+}
+
+/** The picture strip's size: two slots across the bottom, as tall as the frames plus a caption. */
+function stripOf({ cam }, cssW) {
+  const w = Math.min(360, Math.floor((cssW - 30) / 2));
+  return { w, h: Math.round((w * cam.heightPx) / cam.widthPx) + 44 };
+}
+
+/** A haloed label at (x, y). */
+function tag(ctx, c, text, x, y, color, align = 'left') {
+  ctx.setLineDash([]); ctx.font = '600 13px Inter, system-ui, sans-serif'; ctx.textBaseline = 'middle'; ctx.textAlign = align;
+  ctx.globalAlpha = 1; ctx.strokeStyle = c.bg; ctx.lineWidth = 4; ctx.lineJoin = 'round'; ctx.strokeText(text, x, y);
+  ctx.fillStyle = color; ctx.fillText(text, x, y);
+  ctx.textAlign = 'left';
 }
 
 /** A label beside a ball, on the left or the right. */

@@ -16,7 +16,7 @@ export function theme() {
   if (cached) return cached;
   const cs = getComputedStyle(document.documentElement);
   const get = (n) => cs.getPropertyValue(n).trim();
-  cached = { bg: get('--bg'), ink: get('--ink'), ink2: get('--ink-2'), ink3: get('--ink-3'), line: get('--line') };
+  cached = { bg: get('--bg'), ink: get('--ink'), ink2: get('--ink-2'), ink3: get('--ink-3'), line: get('--line'), bad: get('--bad') };
   return cached;
 }
 export function invalidateTheme() { cached = null; }
