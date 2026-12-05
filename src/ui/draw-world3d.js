@@ -18,7 +18,7 @@ export function createWorld3dRenderer(canvas) {
   const cam = { ...VIEW0 };
   let proj = null; // the last projection, for toMeters
 
-  function setup(view, cssW, cssH) {
+  function setup(view, cssW, cssH, extra = []) {
     const { width: W, height: H, depth: D } = view.config.world;
     const C = [W / 2, H / 2, D * 0.3];
     const R = Math.max(W, H) * 1.3;
@@ -31,6 +31,7 @@ export function createWorld3dRenderer(canvas) {
     // Fit the room's eight corners into the canvas.
     const corners = [];
     for (const x of [0, W]) for (const y of [0, H]) for (const z of [0, D]) corners.push(raw([x, y, z]));
+    for (const p of extra) corners.push(raw(p)); // cameras mounted outside the room stay in the picture
     const minX = Math.min(...corners.map((c) => c[0])), maxX = Math.max(...corners.map((c) => c[0]));
     const minY = Math.min(...corners.map((c) => c[1])), maxY = Math.max(...corners.map((c) => c[1]));
     const F = Math.min((cssW - 24) / (maxX - minX), (cssH - 24) / (maxY - minY));
@@ -46,7 +47,9 @@ export function createWorld3dRenderer(canvas) {
     const cssH = Math.round(cssW * 0.62);
     const { ctx } = fitCanvas(canvas, cssW, cssH);
     const c = theme();
-    const P = setup(view, cssW, cssH);
+    // With pictures in the top right corner, fit the room in the space to their left.
+    const reserve = pixels?.last && cssW >= 600 ? pipWidth(cssW, Boolean(pixels.camB)) + 16 : 0;
+    const P = setup(view, cssW - reserve, cssH, [pixels?.cam?.pos, pixels?.camB?.pos].filter(Boolean));
     ctx.clearRect(0, 0, cssW, cssH);
     ctx.fillStyle = c.bg; ctx.fillRect(0, 0, cssW, cssH);
 
@@ -73,7 +76,7 @@ export function createWorld3dRenderer(canvas) {
       ctx.globalAlpha = 0.85; ctx.strokeStyle = c.ink; ctx.lineWidth = 1.2;
       ctx.strokeRect(q.x - 6, q.y - 4, 12, 8);
       ctx.beginPath(); ctx.moveTo(q.x + 6, q.y); ctx.lineTo(q.x + 11, q.y - 4); ctx.lineTo(q.x + 11, q.y + 4); ctx.closePath(); ctx.stroke();
-      ctx.globalAlpha = 0.6; ctx.fillStyle = c.ink2; ctx.fillText(label, q.x - 18, q.y - 12);
+      ctx.globalAlpha = 0.6; ctx.fillStyle = c.ink2; ctx.textAlign = 'center'; ctx.fillText(label, q.x + 2, q.y + 14); ctx.textAlign = 'left';
     }
 
     // The pixel cameras' fields of view (a short pyramid along the four corner rays), and each
@@ -128,6 +131,8 @@ export function createWorld3dRenderer(canvas) {
     }
     const tr = view.truth;
     items.push({ p: [tr.x, tr.y, tr.z ?? 0], kind: 'truth' });
+    const dc = pixels?.decoy;
+    if (dc) items.push({ p: [dc.x, dc.y, dc.z], kind: 'decoy' });
     for (const it of items) it.q = P(...it.p);
     items.sort((a, b) => b.q.zc - a.q.zc);
 
@@ -135,7 +140,7 @@ export function createWorld3dRenderer(canvas) {
     for (const it of items) {
       if (it.kind === 'recent' || it.kind === 'flight') continue;
       const g = P(it.p[0], it.p[1], 0);
-      const big = it.kind === 'truth' || it.on;
+      const big = it.kind === 'truth' || it.kind === 'decoy' || it.on;
       ctx.globalAlpha = big ? 0.18 : 0.08; ctx.fillStyle = c.ink;
       ctx.beginPath(); ctx.ellipse(g.x, g.y, Math.max(2.5, g.s * 0.16), Math.max(1.2, g.s * 0.07), 0, 0, Math.PI * 2); ctx.fill();
       ctx.globalAlpha = big ? 0.35 : 0.15; ctx.strokeStyle = c.ink2; ctx.lineWidth = 1; ctx.setLineDash([1, 3]);
@@ -166,6 +171,13 @@ export function createWorld3dRenderer(canvas) {
         ctx.globalAlpha = 0.85; mark(ctx, it.m.sensor, q.x, q.y, 3.4, false);
         ctx.globalAlpha = 0.25; ctx.beginPath(); ctx.arc(q.x, q.y, 7, 0, Math.PI * 2); ctx.stroke();
         ctx.globalAlpha = 0.9; ctx.beginPath(); ctx.arc(q.x, q.y, 7, -Math.PI / 2, -Math.PI / 2 + it.prog * Math.PI * 2); ctx.stroke();
+      } else if (it.kind === 'decoy') {
+        // The look-alike: the same size, drawn hollow so the eye can tell which is which.
+        const rad = Math.max(6, q.s * 0.3);
+        ctx.globalAlpha = 0.9; ctx.strokeStyle = c.ink; ctx.lineWidth = 1.6;
+        ctx.beginPath(); ctx.arc(q.x, q.y, rad - 0.8, 0, Math.PI * 2); ctx.stroke();
+        ctx.globalAlpha = 0.6; ctx.fillStyle = c.ink2; ctx.font = '11px Inter, system-ui, sans-serif'; ctx.textBaseline = 'middle';
+        ctx.fillText('look-alike', q.x + rad + 4, q.y);
       } else if (it.kind === 'truth') {
         const rad = Math.max(6, q.s * 0.3);
         ctx.globalAlpha = 1; ctx.fillStyle = c.ink;
@@ -202,7 +214,7 @@ export function createWorld3dRenderer(canvas) {
     const panes = [{ cam, frame: last.frame, det: last.det }];
     if (camB && last.frameB) panes.push({ cam: camB, frame: last.frameB, det: last.detB });
     const two = panes.length === 2;
-    const w = Math.round(two ? Math.min(240, Math.max(120, cssW * 0.24)) : Math.min(300, Math.max(130, cssW * 0.3)));
+    const w = pipWidth(cssW, two);
     const x0 = cssW - w - 10;
     let y0 = 10, h = 0;
     panes.forEach((pn, i) => {
@@ -215,7 +227,7 @@ export function createWorld3dRenderer(canvas) {
     ctx.font = '11px Inter, system-ui, sans-serif'; ctx.textBaseline = 'top'; ctx.textAlign = 'right';
     ctx.fillStyle = c.ink2; ctx.globalAlpha = 0.95;
     const narrow = cssW < 600, r = last.reading, d = last.det ?? last.detB;
-    const sdOf = (x) => `±${(100 * longAxis(x.cov).sd).toFixed(0)} cm`;
+    const sdOf = (x) => { const v = 100 * longAxis(x.cov).sd; return `±${v.toFixed(v < 1 ? 1 : 0)} cm`; };
     let cap = narrow ? 'no ball found' : 'Local camera: no ball found', cap2 = '';
     if (r?.nCams === 2) {
       cap = narrow ? `fused: ${sdOf(r)}` : `Lines of sight meet within ${(100 * last.gap).toFixed(1)} cm: fused, ${sdOf(r)}`;
@@ -299,6 +311,8 @@ export function createWorld3dRenderer(canvas) {
 
   return { draw, toMeters, orbit, resetView };
 }
+
+const pipWidth = (cssW, two) => Math.round(two ? Math.min(240, Math.max(120, cssW * 0.24)) : Math.min(300, Math.max(130, cssW * 0.3)));
 
 /** A covariance's long axis: unit vector v and the sigma along it (power iteration). */
 function longAxis(C) {

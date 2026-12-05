@@ -130,6 +130,8 @@ export function buildControls({ world, getConfig, onActive, onCompare, onRestart
   const pixels = document.getElementById('pixels3d');
   const stereoRow = document.getElementById('stereo-row');
   const stereo = document.getElementById('stereo3d');
+  const twinRow = document.getElementById('twin-row');
+  const twin = document.getElementById('twin3d');
   const applyDims = (d) => {
     dims.value = String(d);
     gravityRow.hidden = d !== 3;
@@ -145,7 +147,7 @@ export function buildControls({ world, getConfig, onActive, onCompare, onRestart
   dims.addEventListener('change', () => {
     const d = Number(dims.value);
     const p = { world: { dims: d } };
-    if (d !== 3 && pixels.checked) { pixels.checked = false; stereo.checked = false; Object.assign(p, pixelsPatch(false)); liveSetters.fast?.(false); }
+    if (d !== 3 && pixels.checked) { pixels.checked = false; stereo.checked = false; twin.checked = false; Object.assign(p, pixelsPatch(false)); liveSetters.fast?.(false); }
     if (d !== 3 && getConfig().target.motion === 'throw') {
       Object.assign(p, { target: { motion: 'wander' }, estimators: { maxSpeedMps: DEFAULTS.estimators.maxSpeedMps } });
       motion.value = 'wander'; applyMotion('wander');
@@ -162,29 +164,33 @@ export function buildControls({ world, getConfig, onActive, onCompare, onRestart
   // Real pixels (3D only): the local sensor becomes the rendered camera + blob detector
   // (src/live/pixels3d.js, driven from main.js), mounted high and wide so it sees the room.
   // A second camera (world.camera3d2): the two readings are fused where their lines of sight meet.
-  const pixelsPatch = (on, two = false) => ({
+  // A look-alike (world.decoy3d) rides in front of the target on camera 1's line of sight now and then.
+  const pixelsPatch = (on, two = false, look = false) => ({
     world: {
       camera3d: on ? WIDE_CAMERA3D : { ...DEFAULTS.world.camera3d, lookAt: CAMERA3D_DEFAULTS.lookAt, hfovDeg: CAMERA3D_DEFAULTS.hfovDeg },
       camera3d2: on && two ? SIDE_CAMERA3D : null,
+      decoy3d: on && look ? {} : null,
     },
     sensors: { fast: { source: on ? 'live' : 'sim' } },
   });
   pixels.checked = cfg.world.dims === 3 && cfg.sensors.fast?.source === 'live';
   stereo.checked = pixels.checked && Boolean(cfg.world.camera3d2);
-  stereoRow.hidden = !pixels.checked;
+  twin.checked = pixels.checked && Boolean(cfg.world.decoy3d);
+  stereoRow.hidden = twinRow.hidden = !pixels.checked;
   pixels.addEventListener('change', () => {
-    if (!pixels.checked) stereo.checked = false;
-    stereoRow.hidden = !pixels.checked;
-    world.setConfig(pixelsPatch(pixels.checked, stereo.checked));
+    if (!pixels.checked) stereo.checked = twin.checked = false;
+    stereoRow.hidden = twinRow.hidden = !pixels.checked;
+    world.setConfig(pixelsPatch(pixels.checked, stereo.checked, twin.checked));
     liveSetters.fast?.(pixels.checked);
     onRestart();
   });
-  stereo.addEventListener('change', () => { world.setConfig(pixelsPatch(true, stereo.checked)); onRestart(); });
+  for (const el of [stereo, twin]) el.addEventListener('change', () => { world.setConfig(pixelsPatch(true, stereo.checked, twin.checked)); onRestart(); });
   syncers.push((c) => {
     applyDims(c.world.dims); gravity.checked = c.estimators.gravity > 0;
     pixels.checked = c.world.dims === 3 && c.sensors.fast?.source === 'live';
     stereo.checked = pixels.checked && Boolean(c.world.camera3d2);
-    stereoRow.hidden = c.world.dims !== 3 || !pixels.checked;
+    twin.checked = pixels.checked && Boolean(c.world.decoy3d);
+    stereoRow.hidden = twinRow.hidden = c.world.dims !== 3 || !pixels.checked;
   });
   const speed = slider({
     label: 'Speed', min: 0.5, max: 6, step: 0.1, value: cfg.target.speed, fmt: (v) => `${v.toFixed(1)} m/s`,

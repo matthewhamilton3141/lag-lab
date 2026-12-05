@@ -32,14 +32,15 @@ async function boot() {
   setupTheme();
   const mod = await import('../sim/world.js');
   if (typeof mod.createWorld !== 'function') throw new Error('world.js has no createWorld export');
-  // ?dims=3&motion=throw&gravity&pixels (pixels=2: two cameras): start in 3D (links from the reading page use these).
+  // ?dims=3&motion=throw&gravity&pixels (pixels=2: two cameras; &twin: a look-alike): start in 3D (links from the reading page use these).
   const start = {};
   if (params.get('dims') === '3') start.world = { dims: 3 };
   if (params.get('motion')) start.target = { motion: params.get('motion') };
   if (start.target?.motion === 'throw') start.estimators = { maxSpeedMps: 12 };
   if (params.has('pixels') && start.world) {
     const { WIDE_CAMERA3D, SIDE_CAMERA3D } = await import('../live/pixels3d.js');
-    Object.assign(start.world, { camera3d: WIDE_CAMERA3D }, params.get('pixels') === '2' ? { camera3d2: SIDE_CAMERA3D } : {});
+    Object.assign(start.world, { camera3d: WIDE_CAMERA3D }, params.get('pixels') === '2' ? { camera3d2: SIDE_CAMERA3D } : {},
+      params.has('twin') ? { decoy3d: {} } : {});
     start.sensors = { fast: { source: 'live' } };
   }
   if (params.has('gravity')) start.estimators = { ...start.estimators, gravity: 9.81, floor: { z: 0.11, restitution: 0.6, roll: 0.85 } };
@@ -73,7 +74,7 @@ async function boot() {
     pxT = v.t;
     px.tick();
   }
-  const pixelsView = () => (px ? { cam: px.cam, camB: px.camB, last: px.last(), stats: px.stats(), pending: px.pending() } : null);
+  const pixelsView = () => (px ? { cam: px.cam, camB: px.camB, decoy: px.decoy(), last: px.last(), stats: px.stats(), pending: px.pending() } : null);
   const remoteParam = params.get('remote');
   live = buildLivePanel({
     world, controls,
@@ -355,6 +356,15 @@ function smoke(world, render, step, pixelStats) {
         for (let i = 0; i < 60; i++) step();
         render(true);
         if (!(pixelStats()?.both > 0)) problems.push(`two cameras never fused (${JSON.stringify(pixelStats())})`);
+        const look = document.getElementById('twin3d');
+        if (!look || look.closest('[hidden]')) problems.push('look-alike switch missing or hidden with pixels on');
+        else {
+          look.checked = true; look.dispatchEvent(new Event('change'));
+          for (let i = 0; i < 30; i++) step();
+          render(true);
+          if (!world.view().config.world.decoy3d || !(pixelStats()?.frames > 0)) problems.push('look-alike did not start');
+          look.checked = false; look.dispatchEvent(new Event('change'));
+        }
       }
       pix.checked = false; pix.dispatchEvent(new Event('change'));
       if (world.view().config.sensors.fast.source !== 'sim') problems.push('pixels off did not restore the simulated sensor');

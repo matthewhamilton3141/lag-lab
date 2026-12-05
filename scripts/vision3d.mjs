@@ -22,7 +22,9 @@
 //     and by camera B. Coverage (both / one / neither), and the 3D error of one camera alone
 //     (distance from size), of the two fused by their covariances, and of the rays alone
 //     (triangulated, size ignored), by range from the first camera.
-//   node scripts/vision3d.mjs loop [motion] [--seeds 1,2,3] [--seconds 60] [--patch '{json}']
+//   node scripts/vision3d.mjs loop [motion] [--seeds 1,2,3] [--seconds 60] [--patch '{json}'] [--twin]
+//     --twin: a look-alike flies too (src/sim/decoy3d.js), riding in front of the target on
+//     camera 1's line of sight now and then; counts readings nearer it than the target.
 //     Closed loop: the 3D world with the LOCAL sensor replaced by rendered frames + the
 //     detector (40 ms late, like the sim's), the remote still simulated. Every estimator,
 //     against the same world with the simulated local sensor.
@@ -225,10 +227,11 @@ function loop() {
   const patch = JSON.parse(opt('--patch', '{}'));
   let base = mergeConfig(mergeConfig(WIDE, { world: { dims: 3 }, target: { motion } }), motion === 'throw' ? { estimators: { maxSpeedMps: 12 } } : {});
   base = mergeConfig(base, patch);
+  if (args.includes('--twin')) base = mergeConfig(base, { world: { decoy3d: {} } });
   const ids = ESTIMATORS.map((e) => e.id);
   const run = (pixels) => {
     const acc = Object.fromEntries(ids.map((id) => [id, []]));
-    let frames = 0, found = 0;
+    let frames = 0, found = 0, onDecoy = 0;
     for (const seed of seeds) {
       const cfg = mergeConfig(base, { seed, ...(pixels ? { sensors: { fast: { source: 'live' } } } : {}) });
       const w = createWorld(cfg);
@@ -242,14 +245,14 @@ function loop() {
         const s = w.sample();
         for (const id of ids) if (s.err[id] != null) acc[id].push(s.err[id]);
       }
-      if (px) { frames += px.stats().frames; found += px.stats().found; }
+      if (px) { frames += px.stats().frames; found += px.stats().found; onDecoy += px.stats().onDecoy; }
     }
     const rmse = Object.fromEntries(ids.map((id) => [id, Math.sqrt(acc[id].reduce((a, v) => a + v * v, 0) / Math.max(1, acc[id].length))]));
-    return { rmse, frames, found };
+    return { rmse, frames, found, onDecoy };
   };
   const simRun = run(false), pixRun = run(true);
   console.log(`\n3D closed loop, ${motion}, seeds ${seeds.join(',')} x ${seconds} s: estimate rmse, cm`);
-  console.log(`local camera from pixels: ball found in ${pixRun.found} of ${pixRun.frames} frames`);
+  console.log(`local camera from pixels: ball found in ${pixRun.found} of ${pixRun.frames} frames${base.world.decoy3d ? `, ${pixRun.onDecoy} readings (${((100 * pixRun.onDecoy) / Math.max(1, pixRun.found)).toFixed(1)}%) nearer the look-alike than the target` : ''}`);
   console.log('estimator           simulated local   local from pixels');
   for (const e of ESTIMATORS) console.log(`${e.label.padEnd(20)}${(100 * simRun.rmse[e.id]).toFixed(1).padStart(16)}${(100 * pixRun.rmse[e.id]).toFixed(1).padStart(20)}`);
 }

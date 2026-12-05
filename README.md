@@ -739,6 +739,24 @@ The two lines of sight pass a median 0.4 cm apart (99th percentile 2.1 cm). Fusi
 
 A drone tracked to 9 cm through a 40 ms local camera and a 220 ms remote. Newest arrival stays high because every remote answer, 220 ms stale, yanks it back. The last row is the thrown ball's lesson again, louder: the sharper the readings, the more a filter that doesn't know about bounces throws away. In the playground, "And a second camera, on the side wall" appears under real pixels; `/?dims=3&pixels=2` opens with both.
 
+### A look-alike that flies
+
+Two balls on the same line of sight look alike in direction and differ only in the distance one camera measures worst. `src/sim/decoy3d.js` is built to exploit that: a second, identical ball roams the room, then rides 1 m in front of the target on camera 1's line of sight for 1.2 s, hiding it, and leaves straight on at the target's velocity (where a filter coasting on the target expects the target). One camera takes the blob nearest where the estimate would appear. Two cameras pair every blob in one picture with every blob in the other whose lines of sight meet, fuse each pair, and take the fused point nearest the estimate in 3D. While the decoy hides the target from camera 1, both pairings meet: camera 1's line of sight passes through both balls. Both fused points are sharp, though, so the one 1 m from the estimate is plainly not the target. With no estimate yet and two balls that both fit, the pixel camera sends nothing until the remote's first answer says which ball is the target. Nothing in the pictures can say that.
+
+`vision3d.mjs loop <motion> --twin` (remote simulated, and always on the target; 3 seeds x 60 s, rmse cm; `data/vision3d/twin/`):
+
+| | Readings on the look-alike | Newest | Dead reckoning | Rewind | Adaptive |
+|---|---|---|---|---|---|
+| wander, one camera, no look-alike | - | 44.9 | 30.3 | 25.8 | 25.5 |
+| wander, one camera, look-alike | 19.1% | 94.0 | 102.2 | 67.0 | 64.8 |
+| wander, two cameras, look-alike | 1.8% | 66.5 | 81.7 | **19.0** | **19.0** |
+| figure eight, one camera, no look-alike | - | 52.4 | 33.2 | 27.4 | 27.6 |
+| figure eight, one camera, look-alike | 19.4% | 126.2 | 128.7 | 46.2 | 45.5 |
+| figure eight, two cameras, look-alike | 3.2% | 106.6 | 111.5 | **11.4** | **11.3** |
+| figure eight, two cameras, no look-alike | - | 41.0 | 7.9 | 6.8 | 6.7 |
+
+The second camera cuts readings on the decoy by a factor of 6 to 10, and the filters with the look-alike flying are better than one camera without it. Dead reckoning and newest arrival don't recover. They take each reading as it comes, with no gate, so even 2-3% wrong readings throw them by a meter. The filters' gate removes the few that get through. In the playground, "A look-alike flies too" appears under real pixels (`/?dims=3&pixels=2&twin`), drawn hollow, so you can watch camera 1's picture show one ball where there are two.
+
 Not in 3D yet: the playground's live GPU mode (its local camera does read pixels in 3D) and `split-brain.mjs` (with the VLM, the scenery map, identity and the moving camera), the perception bench and the obstacle bench. They work on 2D pictures of a floor. In 3D, the real GPU runs through `scripts/vision3d.mjs live` only.
 
 Other clips: `node scripts/make-clip.mjs` renders the before/after clips of the simulated scene (`node scripts/sim-recordings.mjs` first, for the two simulated ones). `docs/prior-art.md` is a sourced brief on what these techniques are called in tracking, robotics and games. `docs/prior-art-identity.md` does the same for identity and the mirror test: the check itself is a known idea (LLM-judge position consistency, flip test-time augmentation), Qwen2.5-VL's side bias is documented, and what we found no precedent for is folding the mirror into frames already being sent and using the score to gate a slow sensor's identity votes.

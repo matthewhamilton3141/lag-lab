@@ -12,12 +12,19 @@
 // readings are fused by their covariances (src/live/stereo3d.js) into one, sharp in every
 // direction; otherwise the one that found it (or the first camera's) goes alone.
 //
+// Look-alike (world.decoy3d: {} or options over DECOY3D_DEFAULTS, src/sim/decoy3d.js): a second
+// ball, rendered in every frame. One camera takes the blob nearest where the estimate would
+// appear (detect3d's hint). Two cameras pair every blob in one picture with every blob in the
+// other whose lines of sight meet, fuse each pair, and take the fused point nearest the
+// estimate, in 3D: both fused points are sharp, so a decoy 1 m away is 1 m away.
+//
 // noise: true is the exact per-pixel noise the benches use; 'table' is the same size of noise
 // from a precomputed table, about 10 times faster, for the browser.
 
 import { createPinhole } from './camera3d.js';
 import { renderFrame3d, BALL3D } from './scene3d.js';
-import { detect3d } from './detect3d.js';
+import { detect3d, detectAll3d } from './detect3d.js';
+import { createDecoy3d } from '../sim/decoy3d.js';
 import { createSchedule } from '../sim/sensors.js';
 import { streamFor } from '../sim/rng.js';
 import { fuse3d, rayGap } from './stereo3d.js';
@@ -40,7 +47,7 @@ export function cameraFor(cfg, key = 'camera3d') {
 }
 
 /** Which cameras a config mounts: a new key means a new driver. */
-export const pixelsKey = (cfg) => JSON.stringify([cfg.world.camera3d ?? {}, cfg.world.camera3d2 ?? null]);
+export const pixelsKey = (cfg) => JSON.stringify([cfg.world.camera3d ?? {}, cfg.world.camera3d2 ?? null, cfg.world.decoy3d ?? null]);
 
 export function createPixels3d({ world, noise = true, sensor = 'fast' }) {
   const pk0 = world.peek();
@@ -51,29 +58,51 @@ export function createPixels3d({ world, noise = true, sensor = 'fast' }) {
   const clock = createSchedule(sensor);
   const lat = streamFor(seed, 'vision3d:latency');
   const pending = [];
-  const stats = { frames: 0, found: 0, both: 0, apart: 0 };
+  const stats = { frames: 0, found: 0, both: 0, apart: 0, onDecoy: 0, ambiguous: 0 };
+  const dcfg = pk0.config.world.decoy3d;
+  const decoy = dcfg ? createDecoy3d(pk0.config, seed, dcfg === true ? {} : dcfg) : null;
   let last = null;
 
   function tick() {
     const pk = world.peek();
     const t = pk.t;
     const sp = pk.config.sensors[sensor];
+    decoy?.step(10, pk.truth);
+    const dState = decoy?.state() ?? null;
     // Due readings first (they reach the robot now), then this tick's capture.
     for (let j = pending.length - 1; j >= 0; j--) if (pending[j].tArrive <= t) { world.inject(pending[j].m); pending.splice(j, 1); }
     if (sp.source !== 'live' || !clock.due(t, sp.rateHz ?? 30, sp.enabled !== false)) return;
     stats.frames++;
-    const frame = renderFrame3d({ cam, world: pk.config.world, ball: pk.truth, seed, t, noise });
+    const balls = dState ? [pk.truth, dState] : [pk.truth];
+    const frame = renderFrame3d({ cam, world: pk.config.world, balls, seed, t, noise });
     const hint = pk.est ? { x: pk.est.x, y: pk.est.y, z: pk.est.z ?? 1 } : null;
-    const det = detect3d(frame, cam, { radiusM: BALL3D.radiusM, hint });
-    let frameB = null, detB = null, gap = null;
+    let det = detect3d(frame, cam, { radiusM: BALL3D.radiusM, hint });
+    let frameB = null, detB = null, gap = null, r = det;
     if (camB) {
-      frameB = renderFrame3d({ cam: camB, world: pk.config.world, ball: pk.truth, seed: seed + 7777, t, noise });
+      frameB = renderFrame3d({ cam: camB, world: pk.config.world, balls, seed: seed + 7777, t, noise });
       detB = detect3d(frameB, camB, { radiusM: BALL3D.radiusM, hint });
+      r = det ?? detB;
+      const as = detectAll3d(frame, cam, { radiusM: BALL3D.radiusM }), bs = detectAll3d(frameB, camB, { radiusM: BALL3D.radiusM });
+      let best = null, nPairs = 0;
+      for (const a of as) {
+        for (const b of bs) {
+          const g = rayGap(cam.pos, a, camB.pos, b).gapM;
+          if (!(g <= GAP_M)) continue;
+          nPairs++;
+          const f = fuse3d([a, b]);
+          const score = hint ? Math.hypot(f.x - hint.x, f.y - hint.y, f.z - hint.z) : g;
+          if (!best || score < best.score) best = { a, b, g, f, score };
+        }
+      }
+      // No estimate yet and two balls that both fit: which is the target is not this camera's
+      // to say. Send nothing; the first remote answer starts the track.
+      if (best && !hint && nPairs > 1) { det = best.a; detB = best.b; r = null; stats.ambiguous++; }
+      else if (best) { det = best.a; detB = best.b; gap = best.g; r = best.f; stats.both++; }
+      else if (det && detB) { gap = rayGap(cam.pos, det, camB.pos, detB).gapM; r = det; stats.apart++; }
     }
-    let r = det ?? detB;
-    if (det && detB) {
-      gap = rayGap(cam.pos, det, camB.pos, detB).gapM;
-      if (gap <= GAP_M) { r = fuse3d([det, detB]); stats.both++; } else stats.apart++;
+    if (r && dState) {
+      const tr = pk.truth;
+      if (Math.hypot(r.x - dState.x, r.y - dState.y, r.z - dState.z) < Math.hypot(r.x - tr.x, r.y - tr.y, r.z - tr.z)) stats.onDecoy++;
     }
     const zl = lat.normal();
     if (r) {
@@ -81,8 +110,8 @@ export function createPixels3d({ world, noise = true, sensor = 'fast' }) {
       pending.push({ tArrive: t + Math.max(0, Math.round((sp.latencyMs ?? 40) + (sp.jitterMs ?? 15) * zl)),
         m: { sensor, tCapture: t, x: r.x, y: r.y, z: r.z, sigma: r.sigma, cov: r.cov } });
     }
-    last = { t, frame, det, hint, frameB, detB, gap, reading: r };
+    last = { t, frame, det, hint, frameB, detB, gap, reading: r, decoy: dState, decoyPhase: decoy?.phase() ?? null };
   }
 
-  return { cam, camB, camKey, tick, last: () => last, stats: () => ({ ...stats }), pending: () => pending.map((p) => ({ ...p.m, tArrive: p.tArrive })) };
+  return { cam, camB, camKey, tick, decoy: () => decoy?.state() ?? null, last: () => last, stats: () => ({ ...stats }), pending: () => pending.map((p) => ({ ...p.m, tArrive: p.tArrive })) };
 }

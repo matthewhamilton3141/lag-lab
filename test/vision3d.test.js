@@ -132,3 +132,41 @@ test('the pixel camera with a second camera: fused readings, the filter within a
   const rms = Math.sqrt(errs.reduce((s, e) => s + e * e, 0) / errs.length);
   assert.ok(rms < 0.08, `rewind rms ${rms} m`);
 });
+
+test('the flying look-alike rides in front of the target on camera 1\'s line of sight', async () => {
+  const { createDecoy3d } = await import('../src/sim/decoy3d.js');
+  const { WIDE_CAMERA3D } = await import('../src/live/pixels3d.js');
+  const w = createWorld({ seed: 1, world: { dims: 3, camera3d: WIDE_CAMERA3D } });
+  const d = createDecoy3d(w.peek().config, 1);
+  const c = WIDE_CAMERA3D.pos;
+  let escorted = 0;
+  for (let i = 0; i < 1500; i++) {
+    w.step();
+    const tr = w.peek().truth;
+    d.step(10, tr);
+    if (d.phase() !== 'escort') continue;
+    const s = d.state();
+    const a = [tr.x - c[0], tr.y - c[1], tr.z - c[2]], b = [s.x - c[0], s.y - c[1], s.z - c[2]];
+    const na = Math.hypot(...a), nb = Math.hypot(...b);
+    const ang = Math.acos(Math.min(1, (a[0] * b[0] + a[1] * b[1] + a[2] * b[2]) / (na * nb)));
+    if (++escorted > 20) { // once eased in
+      assert.ok(ang < 0.01, `angle ${ang}`);
+      assert.ok(Math.abs(na - nb - 1) < 0.1, `in front by ${na - nb}`);
+    }
+  }
+  assert.ok(escorted > 50, `escorted ${escorted} ticks`);
+});
+
+test('with a look-alike, one camera is fooled now and then; two cameras pair the right ball', async () => {
+  const { createPixels3d, WIDE_CAMERA3D, SIDE_CAMERA3D } = await import('../src/live/pixels3d.js');
+  const run = (camera3d2) => {
+    // The (simulated) remote stays on: it is what says which ball is the target.
+    const w = createWorld({ seed: 1, world: { dims: 3, camera3d: WIDE_CAMERA3D, camera3d2, decoy3d: {} }, sensors: { fast: { source: 'live' } } });
+    const px = createPixels3d({ world: w, noise: 'table' });
+    for (let i = 0; i < 1100; i++) { w.step(); px.tick(); }
+    return px.stats();
+  };
+  const one = run(null), two = run(SIDE_CAMERA3D);
+  assert.ok(one.onDecoy / one.found > 0.03, `one camera: ${JSON.stringify(one)}`);
+  assert.ok(two.onDecoy / two.found < 0.01, `two cameras: ${JSON.stringify(two)}`);
+});

@@ -29,10 +29,7 @@ export const DETECT3D_DEFAULTS = { threshold: 135, minAreaPx: 5, minCompact: 0.4
  */
 export function detect3d(frame, cam, { radiusM, hint = null, ...o } = {}) {
   const c = { ...DETECT3D_DEFAULTS, ...o };
-  // A blob that touches the edge of the picture is a ball cut off by it: too small, so its
-  // range would come out far too long (meters, not centimeters). Leave it out.
-  let blobs = findBlobs(frame, c.threshold).filter((b) => b.area >= c.minAreaPx && b.compact >= c.minCompact
-    && b.x0 > 0 && b.y0 > 0 && b.x1 < frame.width && b.y1 < frame.height);
+  const blobs = ballBlobs(frame, c);
   if (!blobs.length) return null;
   let best = null;
   if (hint) {
@@ -47,6 +44,19 @@ export function detect3d(frame, cam, { radiusM, hint = null, ...o } = {}) {
   }
   if (!best) for (const b of blobs) if (!best || b.compact > best.compact) best = b;
   return fromBlob(best, cam, radiusM, c);
+}
+
+/** Every ball-like blob in the frame, each as a 3D reading (for pairing across two cameras). */
+export function detectAll3d(frame, cam, { radiusM, ...o } = {}) {
+  const c = { ...DETECT3D_DEFAULTS, ...o };
+  return ballBlobs(frame, c).map((b) => fromBlob(b, cam, radiusM, c));
+}
+
+// A blob that touches the edge of the picture is a ball cut off by it: too small, so its
+// range would come out far too long (meters, not centimeters). Leave it out.
+function ballBlobs(frame, c) {
+  return findBlobs(frame, c.threshold).filter((b) => b.area >= c.minAreaPx && b.compact >= c.minCompact
+    && b.x0 > 0 && b.y0 > 0 && b.x1 < frame.width && b.y1 < frame.height);
 }
 
 /** One blob -> a 3D reading with its covariance. */

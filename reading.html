@@ -1694,6 +1694,17 @@ layer.push({ sensor: 'vlm', tCapture, x, y, sigma: 0.05 }, nowMs);             /
   </tbody>
 </table></div>
 <p>The last row is the lesson of the thrown ball again, louder: with sharper readings, a filter that doesn’t know about bounces throws away even more of the truth. In the playground, tick <em>And a second camera, on the side wall</em> under real pixels (or open <a href="./index.html?dims=3&amp;pixels=2">?dims=3&amp;pixels=2</a>): both pictures show, and each camera’s line of sight to the ball is drawn in the room, crossing where the ball is.</p>
+<h3>A look-alike that flies</h3>
+<p>Now the hard case for one camera: a second, identical ball that now and then rides one meter <em>in front of</em> the target on camera 1’s line of sight, hiding it, then flies off where the target was heading. To camera 1 it is the target, a bit nearer. Distance is exactly what that camera measures worst. Camera 2 sees two balls a meter apart. Both of its balls pair with camera 1’s blob, because camera 1’s line of sight passes through both. But each pairing fixes a point to a centimeter, and only one of those points is where the robot thinks the target is.</p>
+<div class="tablewrap"><table>
+  <thead><tr><th>Drone with a flying look-alike (3 seeds × 60 s)</th><th class="num">Readings on the look-alike</th><th class="num">Rewind</th></tr></thead>
+  <tbody>
+    <tr><td>one camera, no look-alike</td><td class="num">–</td><td class="num">25.8 cm</td></tr>
+    <tr><td>one camera</td><td class="num">19.1%</td><td class="num">67.0 cm</td></tr>
+    <tr><td>two cameras</td><td class="num">1.8%</td><td class="num"><strong>19.0 cm</strong></td></tr>
+  </tbody>
+</table></div>
+<p>With the second camera, the robot tracks the target better with a decoy flying around than it did with one camera and no decoy. Two things it can’t do: say which ball is the target before anyone has told it (the pixel camera waits for the remote’s first answer), and rescue strategies with no gate. Dead reckoning still goes a meter wrong on the 2% of readings that land on the decoy.</p>
 <p class="aside">Not in 3D yet: the playground’s live GPU mode (the VLM, the scenery map, identity, the moving camera) and the perception and obstacle benches. The real GPU runs in 3D through <code>scripts/vision3d.mjs live</code>. They work on 2D pictures of a floor. <code>node scripts/bench.mjs throw</code> and <code>--3d</code> run the bench in 3D; the playground opens in 3D at <a href="./index.html?dims=3&amp;motion=throw&amp;gravity">?dims=3&amp;motion=throw&amp;gravity</a>.</p>
 
 <!-- 22 ----------------------------------------------------------------- -->
@@ -1721,7 +1732,7 @@ layer.push({ sensor: 'vlm', tCapture, x, y, sigma: 0.05 }, nowMs);             /
   <li><strong>A third opinion for the blind spot.</strong> A slow sensor that is consistently wrong can only be caught by an independent source. A second model, or a cheap per-object appearance model learned while identity is trusted, could be that third voice; the 3B and 7B disagree too often (section 19) to be it as they are.</li>
   <li><strong>A purity check that understands swaps.</strong> In a swap, the VLM’s corrections count against it. Telling a correction (votes that move to a new track and stay) from flip-flopping would win back most of what the mirror test still costs with an honest VLM.</li>
   <li><strong>Obstacles in 2-D, with a planner.</strong> The obstacle bench is a straight path where the robot can only wait. A planner that goes around, and obstacles that move, would change what a false stop costs.</li>
-  <li><strong>Identity in 3D.</strong> The real GPU now runs in 3D (section 21), but only on one ball. A look-alike that flies, and the VLM’s “which one” with its mirror test, would bring identity into 3D, where depth is the weak axis: two balls along the same line of sight look alike in direction and differ only in the coordinate one camera measures worst. A second camera’s lines-of-sight check should tell them apart without any history; that is worth measuring.</li>
+  <li><strong>Identity in 3D.</strong> The real GPU now runs in 3D (section 21), but only on one ball. A look-alike that flies, and the VLM’s “which one” with its mirror test, would bring identity into 3D, where depth is the weak axis: two balls along the same line of sight look alike in direction and differ only in the coordinate one camera measures worst. With a second camera, the local side of this is measured (above: readings on a flying decoy drop from 19% to 2%); the VLM’s “which one” in 3D, and its mirror test, are not.</li>
   <li><strong>More seeds live.</strong> The live tables have 5–10 seeds per condition; the spread between seeds is still about as large as the differences between rules.</li>
 </ul>
 

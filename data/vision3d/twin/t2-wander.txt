@@ -1,0 +1,11 @@
+
+3D closed loop, wander, seeds 1,2,3 x 60 s: estimate rmse, cm
+local camera from pixels: ball found in 5374 of 5400 frames, 95 readings (1.8%) nearer the look-alike than the target
+estimator           simulated local   local from pixels
+Newest arrival                 131.1                66.5
+Interpolate                     90.8                94.6
+Dead reckoning                 102.3                81.7
+Filter on arrival               61.1                51.7
+Rewind & replay                 52.2                19.0
+Delayed horizon                 79.8                36.2
+Adaptive predict                49.8                19.0

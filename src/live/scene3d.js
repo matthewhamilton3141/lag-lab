@@ -62,17 +62,20 @@ export function background3d(cam, world) {
 }
 
 /**
- * One frame: the room, the ball at `ball` = { x, y, z } (its centre), its shadow on the floor.
+ * One frame: the room, the ball at `ball` = { x, y, z } (its centre), its shadow on the floor
+ * (or every ball in `balls`).
  * noise: pixel noise from the stream for (seed, t). Returns { width, height, data: Uint8Array }.
  */
-export function renderFrame3d({ cam, world, ball, seed = 1, t = 0, noise = true, style = BALL3D }) {
+export function renderFrame3d({ cam, world, ball, balls = null, seed = 1, t = 0, noise = true, style = BALL3D }) {
   const W = cam.widthPx, H = cam.heightPx;
   const img = new Float32Array(background3d(cam, world));
   const R = style.radiusM;
-  if (ball) {
-    drawShadow3d(img, cam, ball, R);
-    drawBall3d(img, cam, [ball.x, ball.y, ball.z], R, style);
-  }
+  // balls: several look-alikes (a decoy); drawn far to near, so a nearer one hides a farther one.
+  const all = (balls ?? [ball]).filter(Boolean)
+    .map((b) => ({ b, d: (b.x - cam.pos[0]) ** 2 + (b.y - cam.pos[1]) ** 2 + (b.z - cam.pos[2]) ** 2 }))
+    .sort((p, q) => q.d - p.d);
+  for (const { b } of all) drawShadow3d(img, cam, b, R);
+  for (const { b } of all) drawBall3d(img, cam, [b.x, b.y, b.z], R, style);
   const out = new Uint8Array(W * H);
   const rng = noise ? makeRng((seed * 1000003 + t) >>> 0) : null;
   if (noise === 'table') {
