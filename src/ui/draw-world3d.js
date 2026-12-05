@@ -235,16 +235,25 @@ export function createWorld3dRenderer(canvas, view0 = VIEW0) {
         ctx.strokeStyle = c.bg; ctx.lineWidth = 1.5; ctx.stroke();
         if (dc) late.push(() => (clean ? tag(ctx, c, 'real ball', q.x, q.y + rad + 18, c.ink, 'center', 24) : sideLabel(ctx, c, 'target', q, rad, q.x > P(dc.x, dc.y, dc.z).x)));
       } else if (it.kind === 'est') {
-        // clean: the robot is just where it thinks the ball is, a bold cross, red and labeled when off.
-        const offC = clean && it.on ? Math.hypot(it.p[0] - tr.x, it.p[1] - tr.y, it.p[2] - (tr.z ?? 0)) : 0;
-        const k = clean && it.on ? 18 : it.on ? 10 : 7;
-        ctx.globalAlpha = it.on ? 1 : 0.5; ctx.strokeStyle = offC > 0.5 ? bad : c.ink; ctx.lineWidth = clean && it.on ? 4 : it.on ? 2 : 1.2;
-        if (offC > 0.5) { // up and to the left on a leader line: the balls' labels sit level with them
-          const lx = q.x - 64, ly = q.y - 58;
-          ctx.globalAlpha = 0.9; ctx.strokeStyle = bad; ctx.lineWidth = 1.5; line(ctx, { x: q.x - 6, y: q.y - 6 }, { x: lx + 4, y: ly + 10 });
-          ctx.strokeStyle = bad; ctx.lineWidth = clean ? 3.5 : 2;
-          late.push(() => tag(ctx, c, 'robot', lx, ly, bad, 'right', 24));
+        if (clean && it.on) {
+          // clean: the robot is where it thinks the ball is. Drawn last, over the balls, bigger than
+          // them and outlined, so it shows even on the real ball; always labeled, red when off.
+          const off = Math.hypot(it.p[0] - tr.x, it.p[1] - tr.y, it.p[2] - (tr.z ?? 0)) > 0.5;
+          late.unshift(() => {
+            const col = off ? bad : c.ink, k = 26, lx = q.x - 70, ly = q.y - 62;
+            const cross = () => { ctx.beginPath(); ctx.moveTo(q.x - k, q.y); ctx.lineTo(q.x + k, q.y); ctx.moveTo(q.x, q.y - k); ctx.lineTo(q.x, q.y + k); ctx.stroke(); };
+            ctx.setLineDash([]); ctx.globalAlpha = 1; ctx.lineCap = 'round';
+            ctx.strokeStyle = c.bg; ctx.lineWidth = 9; cross();
+            ctx.beginPath(); ctx.arc(q.x, q.y, 11, 0, Math.PI * 2); ctx.stroke();
+            ctx.strokeStyle = col; ctx.lineWidth = 4; cross();
+            ctx.lineWidth = 3; ctx.beginPath(); ctx.arc(q.x, q.y, 11, 0, Math.PI * 2); ctx.stroke();
+            ctx.lineWidth = 1.5; ctx.globalAlpha = 0.9; line(ctx, { x: q.x - 14, y: q.y - 14 }, { x: lx + 4, y: ly + 12 });
+            tag(ctx, c, 'robot', lx, ly, col, 'right', 24);
+          });
+          continue;
         }
+        const k = it.on ? 10 : 7;
+        ctx.globalAlpha = it.on ? 1 : 0.5; ctx.strokeStyle = c.ink; ctx.lineWidth = it.on ? 2 : 1.2;
         ctx.setLineDash(it.on ? [] : DASH[it.id]);
         ctx.beginPath(); ctx.moveTo(q.x - k, q.y); ctx.lineTo(q.x + k, q.y); ctx.moveTo(q.x, q.y - k); ctx.lineTo(q.x, q.y + k); ctx.stroke();
         if (!it.on) labels.push({ id: it.id, ax: q.x, ay: q.y });
