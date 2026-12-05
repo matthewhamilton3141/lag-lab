@@ -3,6 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "description": "A latency layer for robots that use slow or cloud AI perception as late sensors: out-of-order fusion (rewind & replay), adaptive prediction, and target identity from late answers. No dependencies.",
+  "license": "MIT",
   "type": "module",
   "main": "./src/index.js",
   "types": "./index.d.ts",

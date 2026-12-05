@@ -3,6 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "description": "Game netcode ideas (interpolation, dead reckoning, rewind & replay) applied to a robot tracking a target with late, noisy cameras.",
+  "license": "MIT",
   "type": "module",
   "scripts": {
     "start": "node server.mjs",

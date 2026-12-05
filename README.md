@@ -770,3 +770,7 @@ The second camera cuts readings on the decoy by a factor of 6 to 10, and the fil
 Not in 3D yet: the playground's live GPU mode (its local camera does read pixels in 3D) and `split-brain.mjs` (with the VLM, the scenery map, identity and the moving camera), the perception bench and the obstacle bench. They work on 2D pictures of a floor. In 3D, the real GPU runs through `scripts/vision3d.mjs live` only.
 
 Other clips: `node scripts/make-clip.mjs` renders the before/after clips of the simulated scene (`node scripts/sim-recordings.mjs` first, for the two simulated ones). `docs/prior-art.md` is a sourced brief on what these techniques are called in tracking, robotics and games. `docs/prior-art-identity.md` does the same for identity and the mirror test: the check itself is a known idea (LLM-judge position consistency, flip test-time augmentation), Qwen2.5-VL's side bias is documented, and what we found no precedent for is folding the mirror into frames already being sent and using the score to gate a slow sensor's identity votes.
+
+## License
+
+MIT, see [LICENSE](LICENSE). The real footage in `media/` is from Mixkit under its free licence.
